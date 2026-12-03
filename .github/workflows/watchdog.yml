@@ -7,6 +7,11 @@ on:
     # UTC 02:00 = 北京时间 10:00，每天一次
     - cron: '0 2 * * *'
   workflow_dispatch:  # 支持手动触发验证
+    inputs:
+      test_alert:
+        description: '推送测试告警卡片验证飞书通道'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,4 +40,8 @@ jobs:
         run: |
           PY="$(command -v python3 || command -v python)"
           echo "Using interpreter: $PY"
-          "$PY" scripts/watchdog.py
+          if [ "${{ inputs.test_alert }}" = "true" ]; then
+            "$PY" scripts/watchdog.py --test-alert
+          else
+            "$PY" scripts/watchdog.py
+          fi
