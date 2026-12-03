@@ -249,10 +249,12 @@ def mode_check(token: str, dry_run: bool = False) -> int:
         if "🔴" in s or "🟠" in s or "无法" in s or "未配置" in s:
             problems.append("%s 凭证：%s" % (name, s))
 
+    # 无论是否异常都打印摘要到日志，便于追溯（飞书仅在异常时推送）
+    for line in lines:
+        log("  " + line)
+
     if dry_run:
-        log("[dry-run] 以下是将要推送的卡片内容：")
-        print("\n".join(lines))
-        log("[dry-run] 异常项 %d 个" % len(problems))
+        log("[dry-run] 异常项 %d 个，未推送飞书" % len(problems))
         return 0
 
     if problems:
