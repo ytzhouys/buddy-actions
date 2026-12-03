@@ -1,0 +1,38 @@
+name: 签到看门狗
+
+# 每天北京时间 10:00（UTC 02:00）巡检两个签到任务当天是否成功 + 凭证有效期。
+# 只在异常时推飞书，正常静默。与签到任务解耦：签到任务失败或漏跑，看门狗照样告警。
+on:
+  schedule:
+    # UTC 02:00 = 北京时间 10:00，每天一次
+    - cron: '0 2 * * *'
+  workflow_dispatch:  # 支持手动触发验证
+
+permissions:
+  contents: read
+  actions: read      # 查询 workflow runs 所需
+
+concurrency:
+  group: buddy-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 运行巡检
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WB_REFRESH_TOKEN: ${{ secrets.WB_REFRESH_TOKEN }}
+          IMA_CREDENTIALS: ${{ secrets.IMA_CREDENTIALS }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: |
+          PY="$(command -v python3 || command -v python)"
+          echo "Using interpreter: $PY"
+          "$PY" scripts/watchdog.py
