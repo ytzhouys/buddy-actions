@@ -393,6 +393,46 @@ def push_feishu(checkin: dict, cat: dict, ok: bool) -> tuple[bool, str]:
         return False, "飞书推送失败：%s" % str(exc)[:200]
 
 
+# ---------------------------------------------------------------- 失败告警
+def push_failure_alert(title: str, reason: str) -> None:
+    """签到在推送前就失败退出时，也推一张红色告警卡片，避免飞书静默。
+
+    失败不影响脚本退出码。仅在配置了 FEISHU_WEBHOOK 时生效。
+    """
+    webhook = os.environ.get("FEISHU_WEBHOOK", "").strip()
+    if not webhook:
+        log("未配置 FEISHU_WEBHOOK，跳过失败告警")
+        return
+    lines = [
+        "### ❌ Buddy 签到异常",
+        "**时间**：%s" % now_cst(),
+        "**原因**：%s" % reason,
+        "",
+        "请检查 Secret `WB_REFRESH_TOKEN` 是否到期，或到 GitHub Actions 页面查看失败日志。",
+    ]
+    card = {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True},
+            "header": {"title": {"tag": "plain_text", "content": title}, "template": "red"},
+            "elements": [{"tag": "markdown", "content": "\n".join(lines)}],
+        },
+    }
+    secret = os.environ.get("FEISHU_SECRET", "").strip()
+    if secret:
+        ts = int(time.time())
+        card["timestamp"] = str(ts)
+        card["sign"] = feishu_sign(secret, ts)
+    req = urllib.request.Request(webhook, data=json.dumps(card, ensure_ascii=False).encode(), method="POST")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+        log("失败告警已推送飞书（code=%s）" % body.get("code"))
+    except Exception as exc:  # noqa: BLE001
+        log("失败告警推送异常：%s %s" % (type(exc).__name__, str(exc)[:120]))
+
+
 # ---------------------------------------------------------------- 微信/钉钉通用正文
 def build_common_md(checkin: dict, cat: dict, ok: bool) -> tuple[str, str]:
     """构造微信/钉钉通用 markdown（内容与飞书卡片一致）。"""
@@ -443,6 +483,7 @@ def main() -> int:
     rt = os.environ.get("WB_REFRESH_TOKEN", "").strip()
     if not rt:
         log("缺少环境变量 WB_REFRESH_TOKEN（需在本机导出后写入仓库 Secret）")
+        push_failure_alert("Buddy 签到失败", "缺少 Secret `WB_REFRESH_TOKEN`，请重新导出并设置")
         return 2
 
     evidence = {"run_at": now_cst(), "apis": {}, "summary": {}}
@@ -453,6 +494,7 @@ def main() -> int:
         log(str(exc))
         evidence["summary"] = {"fatal": str(exc)[:300]}
         _write_evidence(evidence)
+        push_failure_alert("Buddy 签到失败", str(exc)[:300])
         return 1
 
     checkin = do_checkin(at, evidence)
