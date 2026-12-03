@@ -51,12 +51,31 @@ def gh_token() -> str:
     t = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
     if t:
         return t
+    # 计划任务环境 PATH 精简，git 可能不在 PATH 里；按优先级找可用的 git
+    git_candidates = ["git"]
+    for p in (
+        r"C:\Users\Administrator\AppData\Local\Programs\WorkBuddy\resources\vendor\PortableGit\mingw64\bin\git.exe",
+        r"C:\Program Files\Git\bin\git.exe",
+        r"C:\Program Files\Git\cmd\git.exe",
+    ):
+        if os.path.isfile(p) and p not in git_candidates:
+            git_candidates.append(p)
     try:
-        p = subprocess.run(
-            ["git", "credential", "fill"],
-            input="protocol=https\nhost=github.com\n\n",
-            capture_output=True, text=True, timeout=20,
-        )
+        p = None
+        for git_exe in git_candidates:
+            try:
+                p = subprocess.run(
+                    [git_exe, "credential", "fill"],
+                    input="protocol=https\nhost=github.com\n\n",
+                    capture_output=True, text=True, timeout=20,
+                )
+                if p.stdout.strip():
+                    break
+            except FileNotFoundError:
+                continue
+        if p is None or not p.stdout.strip():
+            return ""
+
         for line in p.stdout.splitlines():
             if line.startswith("password="):
                 return line.split("=", 1)[1].strip()
