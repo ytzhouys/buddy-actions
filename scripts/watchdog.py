@@ -291,7 +291,17 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="签到任务看门狗")
     ap.add_argument("--ensure-watchdog", action="store_true", help="本机兜底：确保云端看门狗今天跑过")
     ap.add_argument("--dry-run", action="store_true", help="只查询打印，不推送飞书")
+    ap.add_argument("--test-alert", action="store_true", help="推送一张测试告警卡片，验证飞书通道")
     args = ap.parse_args()
+
+    if args.test_alert:
+        ok = push_feishu([
+            "**看门狗通道测试** · %s" % now_cst().strftime("%Y-%m-%d %H:%M"),
+            "这是一条测试告警，用于确认飞书通道正常。",
+            "收到即表示：当签到失败或凭证到期时，告警能正常送达。",
+        ], ok=False)
+        log("测试告警推送结果：%s" % ("成功" if ok else "失败"))
+        return 0 if ok else 1
 
     token = gh_token()
     if not token:
