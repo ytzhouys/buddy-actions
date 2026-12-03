@@ -119,18 +119,62 @@ def http_post_json(url, body, headers, timeout=20):
     return data
 
 
+def push_failure_alert(reason):
+    """签到在推送前就失败退出时, 也推一张红色告警卡片, 避免飞书静默。失败不影响退出码。"""
+    webhook = os.environ.get("FEISHU_WEBHOOK", "")
+    if not webhook:
+        print("[提示] 未设置 FEISHU_WEBHOOK, 跳过失败告警。")
+        return
+    lines = [
+        "### ❌ ima 算力签到异常",
+        "**时间**：%s" % now_cst().strftime("%Y-%m-%d %H:%M:%S"),
+        "**原因**：%s" % reason,
+        "",
+        "请检查 Secret `IMA_CREDENTIALS` 是否失效（重新微信扫码提取），或到 GitHub Actions 页面查看失败日志。",
+    ]
+    card = {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True},
+            "header": {"title": {"tag": "plain_text", "content": "ima 签到失败告警"},
+                       "template": "red"},
+            "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}],
+        },
+    }
+    secret = os.environ.get("FEISHU_SECRET", "")
+    if secret:
+        ts = str(int(time.time()))
+        card["timestamp"] = ts
+        card["sign"] = feishu_sign(secret, ts)
+    req = urllib.request.Request(webhook, data=json.dumps(card, ensure_ascii=False).encode(), method="POST")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            r = json.loads(resp.read().decode("utf-8", "ignore"))
+        print("失败告警推送成功: code=%s" % r.get("code"))
+    except Exception as exc:
+        print("失败告警推送异常: %s" % type(exc).__name__)
+
+
+def fail_and_exit(reason):
+    """打印错误 + 推飞书告警 + 非零退出。统一替代裸 sys.exit, 避免静默失败。"""
+    print("[错误] %s" % reason)
+    push_failure_alert(reason)
+    sys.exit(1)
+
+
 def load_credentials():
     """从环境变量读取凭证 (GitHub Secret), 不落盘。"""
     raw = os.environ.get("IMA_CREDENTIALS", "")
     if not raw:
-        sys.exit("[错误] 未设置环境变量 IMA_CREDENTIALS。请在仓库 Secret 中配置。")
+        fail_and_exit("未设置环境变量 IMA_CREDENTIALS。请在仓库 Secret 中配置。")
     try:
         cred = json.loads(raw)
     except Exception:
-        sys.exit("[错误] IMA_CREDENTIALS 不是合法 JSON。")
+        fail_and_exit("IMA_CREDENTIALS 不是合法 JSON。")
     for key in ("ima_uid", "uid_type", "ima_guid", "refresh_token"):
         if not cred.get(key):
-            sys.exit("[错误] IMA_CREDENTIALS 缺少字段 %r, 请重新扫码授权。" % key)
+            fail_and_exit("IMA_CREDENTIALS 缺少字段 %r, 请重新扫码授权。" % key)
     return cred
 
 
@@ -269,9 +313,8 @@ def refresh_access_token(cred):
     data = http_post_json(REFRESH_URL, body, auth_headers(device_cookie))
     token = data.get("token")
     if data.get("code") != 0 or not token:
-        sys.exit(
-            "[错误] 刷新登录失败: code=%s msg=%s\n"
-            "refresh_token 可能已失效。请完全退出 ima 后运行 extract_credentials.py 重新提取。"
+        fail_and_exit(
+            "刷新登录失败: code=%s msg=%s；refresh_token 可能已失效，请重新扫码提取。"
             % (data.get("code"), data.get("msg"))
         )
     return token
@@ -323,11 +366,11 @@ def main():
 
     info = get_activity_info(cookie, token)
     if info.get("code") != 0:
-        sys.exit("[错误] 查询活动失败: code=%s msg=%s" % (info.get("code"), info.get("msg")))
+        fail_and_exit("查询活动失败: code=%s msg=%s" % (info.get("code"), info.get("msg")))
 
     today = find_item(info, "今日")
     if today is None:
-        sys.exit("[错误] 未找到今日条目, 活动可能已改版, 请检查。")
+        fail_and_exit("未找到今日条目，活动可能已改版，请检查。")
 
     # 凭证年龄预警：从 saved_at 算已用天数（凭证无 exp 字段，只能按保存时间估算）
     cred_age = None
