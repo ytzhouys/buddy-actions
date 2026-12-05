@@ -32,16 +32,16 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "ytzhouys/buddy-actions")
 API = "https://api.github.com/repos/" + REPO
 UA = {"User-Agent": "buddy-watchdog", "Accept": "application/vnd.github+json"}
 
-TASKS = [
-    # 签到已改为本机计划任务（scripts/local_checkin.py），云端 daily.yml 不再定时运行，
-    # 所以本机模式（LOCAL_CHECKIN_MODE=1）下只巡检云端仍存在的 ima.yml。
-    # 恢复云端兜底时，把下面这行取消注释，并同步恢复 daily.yml 的 schedule。
-    # ("daily.yml", "Buddy 签到+派猫"),
-    ("ima.yml", "ima 算力签到"),
-]
-
 # 本机签到模式：云端看不到本机任务，也不该再拿已失效的共用 Secret 反复告警
 LOCAL_CHECKIN = os.environ.get("LOCAL_CHECKIN_MODE", "").strip().lower() in ("1", "true", "yes")
+
+TASKS = [("ima.yml", "ima 算力签到")]
+if LOCAL_CHECKIN:
+    # 本机签到完成后会触发 local_relay.yml 代推飞书卡片；这条 run 同时是「今天签到跑过了」的心跳。
+    # 看门狗 10:00 查不到当天成功 run，就说明本机签到漏跑或失败，主动推告警。
+    TASKS.insert(0, ("local_relay.yml", "Buddy 本机签到"))
+else:
+    TASKS.insert(0, ("daily.yml", "Buddy 签到+派猫"))
 
 
 def now_cst() -> datetime:
@@ -60,12 +60,20 @@ def gh_token() -> str:
     # 计划任务环境 PATH 精简，git 可能不在 PATH 里；按优先级找可用的 git
     git_candidates = ["git"]
     for p in (
-        r"C:\Users\Administrator\AppData\Local\Programs\WorkBuddy\resources\vendor\PortableGit\mingw64\bin\git.exe",
         r"C:\Program Files\Git\bin\git.exe",
         r"C:\Program Files\Git\cmd\git.exe",
     ):
         if os.path.isfile(p) and p not in git_candidates:
             git_candidates.append(p)
+    # WorkBuddy 自带 PortableGit，客户端升级后路径里会带版本号；用通配找，别写死版本
+    import glob
+    for pattern in (
+        r"C:\Users\Administrator\AppData\Local\Programs\WorkBuddy\versions\*\resources\vendor\PortableGit\mingw64\bin\git.exe",
+        r"C:\Users\Administrator\AppData\Local\Programs\WorkBuddy\resources\vendor\PortableGit\mingw64\bin\git.exe",
+    ):
+        for p in glob.glob(pattern):
+            if os.path.isfile(p) and p not in git_candidates:
+                git_candidates.append(p)
     try:
         p = None
         for git_exe in git_candidates:
@@ -199,12 +207,12 @@ def feishu_sign(secret: str, ts: int) -> str:
     return base64.b64encode(hmac.new(s.encode(), digestmod=hashlib.sha256).digest()).decode()
 
 
-def push_feishu(lines: list, ok: bool) -> bool:
+def push_feishu(lines: list, ok: bool, title: str | None = None) -> bool:
     webhook = os.environ.get("FEISHU_WEBHOOK", "").strip()
     if not webhook:
         log("未配置 FEISHU_WEBHOOK，跳过推送")
         return False
-    title = "签到看门狗 · %s" % now_cst().strftime("%m-%d %H:%M")
+    title = title or ("签到看门狗 · %s" % now_cst().strftime("%m-%d %H:%M"))
     card = {
         "msg_type": "interactive",
         "card": {
@@ -247,6 +255,27 @@ def mode_ensure_watchdog(token: str) -> int:
     except Exception as exc:  # noqa: BLE001
         log("补触发失败：%s %s" % (type(exc).__name__, str(exc)[:120]))
         return 1
+
+
+def mode_relay() -> int:
+    """云端代推：本机签到把结果经 workflow_dispatch inputs 传过来，用云端 Secret 推飞书。
+
+    本机不存飞书 webhook。成功推绿色卡片，失败推红色卡片。
+    正文用 base64 传，避免换行、引号在 inputs / shell 里被破坏。
+    这条 workflow run 同时也是「本机签到今天跑过了」的心跳，供看门狗巡检。
+    """
+    title = os.environ.get("RELAY_TITLE", "").strip() or "Buddy 本机签到结果"
+    b64 = os.environ.get("RELAY_MD_B64", "").strip()
+    try:
+        md = base64.b64decode(b64).decode("utf-8") if b64 else ""
+    except Exception:  # noqa: BLE001
+        md = ""
+    ok = os.environ.get("RELAY_OK", "").strip().lower() in ("1", "true", "yes")
+    lines = md.splitlines() or ["（无正文）"]
+    lines.insert(0, "**%s**" % title)
+    sent = push_feishu(lines, ok=ok, title=title)
+    log("代推%s：%s" % ("成功" if sent else "失败", title))
+    return 0 if sent else 1
 
 
 def mode_check(token: str, dry_run: bool = False) -> int:
@@ -301,7 +330,11 @@ def main() -> int:
     ap.add_argument("--ensure-watchdog", action="store_true", help="本机兜底：确保云端看门狗今天跑过")
     ap.add_argument("--dry-run", action="store_true", help="只查询打印，不推送飞书")
     ap.add_argument("--test-alert", action="store_true", help="推送一张测试告警卡片，验证飞书通道")
+    ap.add_argument("--relay", action="store_true", help="云端代推：把本机签到结果推成飞书卡片")
     args = ap.parse_args()
+
+    if args.relay:
+        return mode_relay()
 
     if args.test_alert:
         ok = push_feishu([
