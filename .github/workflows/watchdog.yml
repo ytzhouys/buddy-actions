@@ -37,6 +37,8 @@ jobs:
           IMA_CREDENTIALS: ${{ secrets.IMA_CREDENTIALS }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+          # 签到已改本机计划任务：只巡检 ima，不再拿已失效的 WB Secret 告警
+          LOCAL_CHECKIN_MODE: '1'
         run: |
           PY="$(command -v python3 || command -v python)"
           echo "Using interpreter: $PY"

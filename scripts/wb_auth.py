@@ -460,7 +460,8 @@ def _list_workbuddy_pids():
                     ("dwFlags", wintypes.DWORD),
                     ("szExeFile", wintypes.WCHAR * 260)]
 
-    names = {"workbuddy.exe"}
+    # 客户端可执行文件在不同版本里叫法不同：WorkBuddy.exe / WorkBuddy-app.exe
+    names = {"workbuddy.exe", "workbuddy-app.exe"}
     extra = os.environ.get("WORKBUDDY_PROCESS_NAMES", "")
     if extra:
         names |= {n.strip().lower() for n in extra.split(",") if n.strip()}

@@ -162,6 +162,22 @@ def refresh_access_token(rt: str) -> str:
     if not at:
         raise RuntimeError("refresh 应答缺少 accessToken")
     log("access token 已刷新（%s）" % mask(at))
+
+    # 服务端若在应答里下发新的 refresh token（轮换），落到 WB_ROTATE_OUT 指定的文件，
+    # 由工作流把它回写成新的 Secret；否则 Secret 会一直停在旧的一份上，下次必然 401。
+    data = body["data"]
+    new_rt = data.get("refreshToken") or data.get("refresh_token") or ""
+    if isinstance(new_rt, str) and new_rt and new_rt != rt:
+        out = os.environ.get("WB_ROTATE_OUT", "").strip()
+        if out:
+            try:
+                with open(out, "w", encoding="utf-8") as f:
+                    f.write(new_rt)
+                log("服务端下发了新的 refresh token（%s），已写入待回写文件" % mask(new_rt))
+            except Exception as exc:  # noqa: BLE001 - 回写失败不影响本次签到
+                log("写入待回写文件失败：%s" % type(exc).__name__)
+        else:
+            log("服务端下发了新的 refresh token，但未设置 WB_ROTATE_OUT，无法回写 Secret")
     return at
 
 

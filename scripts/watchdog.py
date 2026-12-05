@@ -33,9 +33,15 @@ API = "https://api.github.com/repos/" + REPO
 UA = {"User-Agent": "buddy-watchdog", "Accept": "application/vnd.github+json"}
 
 TASKS = [
-    ("daily.yml", "Buddy 签到+派猫"),
+    # 签到已改为本机计划任务（scripts/local_checkin.py），云端 daily.yml 不再定时运行，
+    # 所以本机模式（LOCAL_CHECKIN_MODE=1）下只巡检云端仍存在的 ima.yml。
+    # 恢复云端兜底时，把下面这行取消注释，并同步恢复 daily.yml 的 schedule。
+    # ("daily.yml", "Buddy 签到+派猫"),
     ("ima.yml", "ima 算力签到"),
 ]
+
+# 本机签到模式：云端看不到本机任务，也不该再拿已失效的共用 Secret 反复告警
+LOCAL_CHECKIN = os.environ.get("LOCAL_CHECKIN_MODE", "").strip().lower() in ("1", "true", "yes")
 
 
 def now_cst() -> datetime:
@@ -262,7 +268,10 @@ def mode_check(token: str, dry_run: bool = False) -> int:
 
     lines.append("")
     lines.append("**② 凭证有效期**")
-    for name, fn in (("Buddy", buddy_token_status), ("ima", ima_cred_status)):
+    checks = [("ima", ima_cred_status)]
+    if not LOCAL_CHECKIN:
+        checks.insert(0, ("Buddy", buddy_token_status))
+    for name, fn in checks:
         s = fn()
         lines.append("- %s：%s" % (name, s))
         if "🔴" in s or "🟠" in s or "无法" in s or "未配置" in s:
