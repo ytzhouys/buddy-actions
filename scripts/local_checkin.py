@@ -40,6 +40,7 @@ import wb_auth  # noqa: E402
 
 BASE_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "BuddyCheckin")
 CACHE_FILE = os.path.join(BASE_DIR, "access_token.dpapi")
+STATE_FILE = os.path.join(BASE_DIR, "state.json")
 LOG_FILE = os.path.join(BASE_DIR, "local.log")
 ENV_FILE = os.path.join(os.path.expanduser("~"), ".buddy-local.env")
 
@@ -97,17 +98,22 @@ def dpapi_unprotect(b64: str) -> bytes:
     return wb_auth._dpapi_unprotect(base64.b64decode(b64))
 
 
-def read_cache():
-    """返回 (access_token, 剩余天数) 或 (None, None)。"""
+def read_cache(verbose: bool = False):
+    """返回 (access_token, 剩余天数) 或 (None, None)。失败原因写日志，不再静默。"""
     try:
         with open(CACHE_FILE, "r", encoding="utf-8") as f:
             obj = json.load(f)
         token = dpapi_unprotect(obj["at"]).decode("utf-8")
         days = daily.token_days_left(token)
         if days is None or days <= 0.5:
+            if verbose:
+                log("缓存里的令牌已临期（剩余 %s 天），不再使用"
+                    % ("%.1f" % days if days is not None else "未知"))
             return None, days
         return token, days
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            log("缓存读取失败：%s: %s" % (type(exc).__name__, str(exc)[:140]))
         return None, None
 
 
@@ -148,22 +154,79 @@ def read_live_token():
     raise RuntimeError("无法读取本机 access token：" + " | ".join(errors))
 
 
-def get_access_token():
-    """优先读客户端当前登录态（最新、到期时间最长），读不到再用本机缓存。"""
+def get_token_with_source():
+    """返回 (token, source)：source 为 "live"（读客户端）或 "cache"（本机缓存兜底）。"""
     try:
         token, _path = read_live_token()
         days = daily.token_days_left(token)
         log("已从客户端登录态读取 access token（剩余 %s）"
             % ("%.1f 天" % days if days is not None else "未知"))
         write_cache(token)
-        return token
+        return token, "live"
     except Exception as exc:  # noqa: BLE001
-        cached, days = read_cache()
+        log("读取客户端登录态失败：%s: %s" % (type(exc).__name__, str(exc)[:160]))
+        cached, days = read_cache(verbose=True)
         if cached:
-            log("客户端登录态不可读（%s），改用本机缓存（剩余 %.1f 天）"
-                % (type(exc).__name__, days))
-            return cached
-        raise
+            log("改用本机缓存（剩余 %.1f 天），客户端可能未启动" % days)
+            return cached, "cache"
+        raise RuntimeError("客户端登录态读不到，缓存也不可用：%s" % str(exc)[:200])
+
+
+def get_access_token():
+    """优先读客户端当前登录态（最新、到期时间最长），读不到再用本机缓存。"""
+    return get_token_with_source()[0]
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_state(state: dict) -> None:
+    try:
+        os.makedirs(BASE_DIR, exist_ok=True)
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as exc:  # noqa: BLE001
+        log("写入状态文件失败（忽略）：%s" % type(exc).__name__)
+
+
+def has_push_channel() -> bool:
+    return any(os.environ.get(k, "").strip() for k in (
+        "FEISHU_WEBHOOK", "WECHAT_WEBHOOK", "SERVERCHAN_KEY",
+        "PUSHPLUS_TOKEN", "DINGTALK_WEBHOOK"))
+
+
+def desktop_alert(title: str, body: str) -> None:
+    """没有任何推送渠道时的本地兜底：落一个显眼的失败文件 + 尝试弹一条消息。"""
+    try:
+        os.makedirs(BASE_DIR, exist_ok=True)
+        path = os.path.join(BASE_DIR, "FAILED.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("[%s] %s\n%s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), title, body))
+        log("已写失败标记文件：%s" % path)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import subprocess
+        subprocess.run(["msg", "*", "/TIME:60", "%s：%s" % (title, body[:120])],
+                       capture_output=True, timeout=10)
+    except Exception:  # noqa: BLE001 - 无 msg 命令/无会话时忽略
+        pass
+
+
+def notify_failure(title: str, body: str) -> None:
+    """失败/预警通知：有渠道就推，没有渠道就在本机显眼地留下来。"""
+    if has_push_channel():
+        try:
+            daily.push_failure_alert(title, body)
+            return
+        except Exception as exc:  # noqa: BLE001
+            log("推送告警失败：%s" % type(exc).__name__)
+    desktop_alert(title, body)
 
 
 def main() -> int:
@@ -171,13 +234,13 @@ def main() -> int:
     args = set(sys.argv[1:])
 
     try:
-        at = get_access_token()
+        at, source = get_token_with_source()
     except Exception as exc:  # noqa: BLE001
         log(str(exc)[:300])
         if "--no-push" not in args:
-            daily.push_failure_alert(
+            notify_failure(
                 "Buddy 签到失败（本机）",
-                "读取本机登录态失败：%s\\n请确认 WorkBuddy 客户端已登录；或稍后手动打开客户端再跑一次。" % str(exc)[:200])
+                "读取登录态失败：%s\n请确认 WorkBuddy 客户端已登录，或打开客户端后再跑一次。" % str(exc)[:200])
         return 1
 
     if "--check" in args:
@@ -186,6 +249,42 @@ def main() -> int:
         return 0
 
     evidence = {"run_at": daily.now_cst(), "apis": {}, "summary": {}}
+
+    # 状态跟踪：连续走"缓存兜底"的天数，用于发现客户端侧悄悄坏掉的情况
+    state = load_state()
+    today = datetime.now().strftime("%Y-%m-%d")
+    streak = int(state.get("cache_streak", 0)) + 1 if source == "cache" else 0
+    warned = state.get("warned") or {}
+    state.update({"cache_streak": streak, "last_source": source,
+                  "last_run": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+
+    days_left = daily.token_days_left(at)
+    if days_left is not None and days_left <= 3 and warned.get("expiry") != today:
+        notify_failure("Buddy 令牌临期（本机）",
+                       "access token 仅剩 %.1f 天，客户端可能多日未启动。请打开一次 WorkBuddy 客户端让它续期。"
+                       % days_left)
+        warned["expiry"] = today
+
+    if streak >= 5 and warned.get("cache_streak") != today:
+        notify_failure("Buddy 签到提醒（本机）",
+                       "已连续 %d 天读不到客户端登录态，一直用本机缓存。可能是客户端升级改了加密格式或进程名，需人工确认。"
+                       % streak)
+        warned["cache_streak"] = today
+
+    # 令牌快照实验：客户端换过令牌就顺手验一次旧令牌是否仍有效（只调只读接口）
+    try:
+        import token_probe
+        res = token_probe.auto_check(at)
+        if res and not res.get("old_token_still_valid") and warned.get("probe") != today:
+            notify_failure("Buddy 缓存兜底可能不可用",
+                           "实测旧 access token 在客户端换新后已失效（HTTP %s）。缓存只到客户端下次启动，"
+                           "客户端未启动的早晨需要另行兜底（例如提前开一下客户端）。" % res.get("http_status"))
+            warned["probe"] = today
+    except Exception as exc:  # noqa: BLE001 - 实验失败不影响签到
+        log("令牌快照比对失败（忽略）：%s" % type(exc).__name__)
+
+    state["warned"] = warned
+    save_state(state)
 
     checkin = daily.do_checkin(at, evidence)
     log("签到：%s / %s" % (checkin.get("action"), checkin.get("msg")))
