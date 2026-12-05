@@ -8,6 +8,7 @@
 | 任务 | 运行位置 | 北京时间 | 脚本 / 工作流 |
 |---|---|---|---|
 | Buddy 签到 + 派猫 | **本机** Windows 计划任务 | 每天 06:30（关机错过则开机后补跑） | `scripts/local_checkin.py` |
+| 签到结果代推 + 心跳 | GitHub Actions 云端 | 由本机签到触发 | `.github/workflows/local_relay.yml` |
 | ima 算力签到 | GitHub Actions 云端 | 每天 07:00 | `.github/workflows/ima.yml` + `scripts/ima_daily.py` |
 | 巡检看门狗 | GitHub Actions 云端 | 每天 10:00，异常才告警 | `.github/workflows/watchdog.yml` + `scripts/watchdog.py` |
 | Buddy 云端旧任务 | 已停用 schedule，**仅手动触发** | — | `.github/workflows/daily.yml` |
@@ -28,8 +29,9 @@ Windows 任务计划 BuddyDailyCheckin（每天 06:30，StartWhenAvailable 补�
    │       └─ 客户端没开 / 文件被占用 → 用 DPAPI 加密的本机缓存兜底
    ├─ 2. 签到：POST checkin-activity-status 查状态 → 未签则 POST daily-checkin
    ├─ 3. 派猫：GET travel/status → arrived 先 claim 领积分 → idle 且今日未派则 depart
-   ├─ 4. 推送：飞书 / 企业微信 / 钉钉 / Server酱 / PushPlus（按 .buddy-local.env 配置）
-   │       └─ 一个渠道都没配 → 不推送，只写本机日志；失败额外留 FAILED.txt + 弹窗
+   ├─ 4. 推送（三级兜底）：配了 .buddy-local.env → 本机直推所有已配渠道
+   │       ├─ 没配 → 触发云端 local_relay.yml，用云端 Secret 代推飞书卡片（默认路径）
+   │       └─ 代推也失败 → 只写本机日志，留 FAILED.txt + 弹窗，不会完全静默
    └─ 5. 退出码只看签到；猫猫异常被隔离，不影响整体成功
 ```
 
@@ -216,5 +218,5 @@ ima 单独一张卡片，显示本周进度与累计算力。
 ## 九、故障与恢复
 
 密钥过期、换群、换电脑、仓库重建、怎么判断出事了 —— 全部看 [恢复说明.md](恢复说明.md)。
-一句话：代码和云端密钥在 GitHub 仓库，本机令牌和 webhook 在这台电脑上；
+一句话：代码和云端密钥在 GitHub 仓库，本机令牌在这台电脑上，webhook 默认只在云端 Secret；
 本机签到出问题先看 `%LOCALAPPDATA%\BuddyCheckin\local.log`。
