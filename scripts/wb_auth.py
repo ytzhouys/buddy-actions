@@ -411,7 +411,7 @@ def _dpapi_unprotect(blob):
     blob_buf = ctypes.create_string_buffer(blob, blob_len)
     class DATA_BLOB(ctypes.Structure):
         _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
-    in_blob = DATA_BLOB(blob_len, blob_buf)
+    in_blob = DATA_BLOB(blob_len, ctypes.cast(blob_buf, ctypes.POINTER(ctypes.c_byte)))
     out_blob = DATA_BLOB()
     res = crypt32.CryptUnprotectData(
         ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob))
