@@ -1,0 +1,49 @@
+name: Buddy 本机签到结果代推
+
+# 本机签到脚本（scripts/local_checkin.py）不存飞书 webhook，签到完成后触发本工作流，
+# 由云端用 Secret 把结果推成飞书卡片：成功绿、失败红。
+#
+# 本工作流当天的成功 run 同时是「本机签到今天跑过了」的心跳，供 watchdog.yml 巡检：
+# 查不到就说明本机没开机 / 签到脚本没跑，看门狗会主动告警。
+on:
+  workflow_dispatch:
+    inputs:
+      relay_title:
+        description: '卡片标题（如 Buddy 签到完成）'
+        type: string
+        required: true
+        default: 'Buddy 本机签到结果'
+      relay_md_b64:
+        description: '卡片正文的 base64（避免换行、引号被破坏）'
+        type: string
+        default: ''
+      relay_ok:
+        description: '签到是否成功（决定卡片颜色）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: buddy-local-relay
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 代推飞书卡片
+        env:
+          RELAY_TITLE: ${{ inputs.relay_title }}
+          RELAY_MD_B64: ${{ inputs.relay_md_b64 }}
+          RELAY_OK: ${{ inputs.relay_ok }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: |
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/watchdog.py --relay
