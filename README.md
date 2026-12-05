@@ -1,34 +1,51 @@
-# Buddy 加油站 + ima 算力 · GitHub Actions 每日自动签到
+# Buddy 加油站 + ima 算力 · 每日自动签到
 
-每天在 GitHub 免费 schedule 定时任务上跑，**单次运行内完成 Buddy 签到 + 派猫**，
-另有一个独立任务每天领 **ima 算力**。结果分别推送到飞书，一眼分清。纯云端 runner，不需要任何常开设备。
+> **架构变更（2026-12-05）**：Buddy 签到已从云端 GitHub Actions 改回**本机计划任务**。
+> 原因：refresh token「一次一换」，云端 Secret 里那份是本机客户端某次登录的快照，
+> 客户端一启动就把它顶废，云端换 access token 必然 401。**重填 Secret 解决不了，别再重填。**
+> 详细的背景、恢复步骤、故障处理见仓库里的 [恢复说明.md](恢复说明.md)。
 
-| 工作流 | 文件 | 北京时间 | 内容 |
+| 任务 | 运行位置 | 北京时间 | 脚本 / 工作流 |
 |---|---|---|---|
-| Buddy 加油站 | `.github/workflows/daily.yml` | 每天 06:00 | 签到 + 派猫 + 飞书卡片 |
-| ima 算力 | `.github/workflows/ima.yml` | 每天 07:00 | 领每日算力 + 周日试领满签奖励 + 飞书卡片 |
+| Buddy 签到 + 派猫 | **本机** Windows 计划任务 | 每天 06:30（关机错过则开机后补跑） | `scripts/local_checkin.py` |
+| ima 算力签到 | GitHub Actions 云端 | 每天 07:00 | `.github/workflows/ima.yml` + `scripts/ima_daily.py` |
+| 巡检看门狗 | GitHub Actions 云端 | 每天 10:00，异常才告警 | `.github/workflows/watchdog.yml` + `scripts/watchdog.py` |
+| Buddy 云端旧任务 | 已停用 schedule，**仅手动触发** | — | `.github/workflows/daily.yml` |
 
-两个任务独立运行、故障互不影响。
+⚠️ **别手动点 `Buddy 加油站每日签到 + 派猫` 的 Run workflow**：它仍读已失效的
+`WB_REFRESH_TOKEN`，跑了必然 401 并推一张红色失败卡片。要手动验证签到，用本机命令（见第三节）。
+
+---
 
 ## 一、它怎么工作
 
+**本机线（Buddy）**
+
 ```
-GitHub Actions (每天 06:00 北京时间)
+Windows 任务计划 BuddyDailyCheckin（每天 06:30，StartWhenAvailable 补跑）
    │
-   ├─ 1. 读 Secret WB_REFRESH_TOKEN → 官方刷新端点换 access token
+   ├─ 1. 读正在运行的 WorkBuddy 客户端登录态，解出 access token（只读，不换 refresh token）
+   │       └─ 客户端没开 / 文件被占用 → 用 DPAPI 加密的本机缓存兜底
    ├─ 2. 签到：POST checkin-activity-status 查状态 → 未签则 POST daily-checkin
-   ├─ 3. 派猫：GET travel/status
-   │        ├─ arrived → POST travel/claim 领取已到家积分 → 重新查状态
-   │        └─ idle 且今日未派 → POST travel/depart 派新一趟（今日已派则跳过）
-   ├─ 4. 飞书：签到结果与猫猫状态分两个区块展示
-   └─ 5. 退出码：只看签到结果；猫猫失败不影响整体成功
+   ├─ 3. 派猫：GET travel/status → arrived 先 claim 领积分 → idle 且今日未派则 depart
+   ├─ 4. 推送：飞书 / 企业微信 / 钉钉 / Server酱 / PushPlus（按 .buddy-local.env 配置）
+   │       └─ 一个渠道都没配 → 不推送，只写本机日志；失败额外留 FAILED.txt + 弹窗
+   └─ 5. 退出码只看签到；猫猫异常被隔离，不影响整体成功
 ```
+
+**云端线（ima）**：用独立的 `IMA_CREDENTIALS` 凭证刷新登录态 → 查活动 → 领每日算力 →
+周日试领满签奖励 → 推飞书等渠道。它和本机客户端**不共用**登录态，所以能稳定跑在云端。
+
+**为什么这么分**：ima 的 refresh token 是独立扫码拿的，服务端轮换只影响自己；
+Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方案都会互相顶掉。
+本机直接读客户端当前的 access token（约 28 天有效，客户端启动即续期），是唯一不需要
+「同步令牌」的做法。
 
 ## 二、真实接口（以本机 app.asar 代码 + 实测请求返回为准）
 
 | 用途 | 方法 | 路径 | 基址 |
 |---|---|---|---|
-| 刷新 access token | POST | `/v2/plugin/auth/token/refresh` | `https://copilot.tencent.com` |
+| 刷新 access token（云端 ima 用） | POST | `/v2/plugin/auth/token/refresh` | `https://copilot.tencent.com` |
 | 签到状态 | POST | `/v2/billing/meter/checkin-activity-status` | `https://www.codebuddy.cn/v2` |
 | 每日签到 | POST | `/v2/billing/meter/daily-checkin` | `https://www.codebuddy.cn/v2` |
 | 旅行状态 | GET | `/activity/growth/buddy/travel/status` | `https://www.workbuddy.cn` |
@@ -37,148 +54,167 @@ GitHub Actions (每天 06:00 北京时间)
 | 派出猫猫 | POST | `/activity/growth/buddy/travel/depart` | `https://www.workbuddy.cn` |
 
 > 注意：签到接口带 `/v2` 前缀；旅行接口**不带** `/v2`，且域名是 `www.workbuddy.cn`。
-> 路径均为本机 WorkBuddy 5.11.3 的 `app.asar` 内实际代码与实测返回确认，
-> 未采用网上流传的旧接口名。若官方改版，按返回码/字段调整即可。
+> 路径均为本机 WorkBuddy 5.11.3 的 `app.asar` 内实际代码与实测返回确认，未采用网上流传的旧接口名。
 
-**派猫前置条件**：账号需已在 WorkBuddy 成长计划中激活 Buddy（`/activity/growth/buddy/info`
-返回的 `buddy` 不为 null）。未激活时 `travel/depart` 会返回 `no active buddy`，
-本脚本会识别并跳过派遣，不报错、不影响签到结论。
+**派猫前置条件**：账号需在 WorkBuddy 成长计划中激活 Buddy（`/activity/growth/buddy/info`
+返回的 `buddy` 不为 null）。未激活时 `travel/depart` 返回 `no active buddy`，脚本识别后跳过，
+不报错、不影响签到结论。
 
-## 三、一次性配置
+## 三、配置
 
-### 1. 本机导出 refresh token（只需在有客户端的电脑做一次）
+### 1. 本机签到：已配好，日常只需一件事
 
-WorkBuddy 5.6.2+ 的 `accessToken`/`refreshToken` 是 AES-256-GCM 信封，
-解封密钥只随客户端进程驻留内存，云端拿不到。因此在本机解封后写入仓库 Secret：
+计划任务 `BuddyDailyCheckin` 已注册（06:30，`StartWhenAvailable=True`，开机后补跑）。
+**保证 WorkBuddy 客户端每周至少启动一次**（启动即自动续期，令牌缓存跟着更新）。
+超过 28 天不开客户端，access token 会过期，打开客户端再跑一次即可。
 
 ```bash
-# 确认 WorkBuddy 已登录且正在运行
-python scripts/export_token.py --check
-
-# 方式 A：本机装了 gh CLI（推荐），token 从 stdin 传入，不进参数、不进日志
-python scripts/export_token.py --repo <你的用户名>/<仓库名>
-
-# 方式 B：没有 gh CLI，导出到仓库外的 0600 文件，手工填入 Secret 后删除文件
-python scripts/export_token.py --out /tmp/wb_rt.txt
+# 立刻手动签一次（不推送）
+python scripts/local_checkin.py --no-push
+# 只检查令牌能不能用
+python scripts/local_checkin.py --check
+# 改执行时间 / 删除任务
+schtasks /Change /TN "BuddyDailyCheckin" /ST 07:10
+schtasks /Delete /TN "BuddyDailyCheckin" /F
 ```
 
-### 2. 在仓库 Settings → Secrets and variables → Actions 添加
+运行日志：`%LOCALAPPDATA%\BuddyCheckin\local.log`。
+
+### 2. 本机通知渠道（与云端 Secret 是两套，别混）
+
+本机脚本读 `%USERPROFILE%\.buddy-local.env`（仓库外，不会提交、不会上传），
+**不读 GitHub Secret**。一行一个 `KEY=VALUE`，填了哪个就走哪个渠道，注释/留空就跳过：
+
+```
+FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx
+FEISHU_SECRET=                 # 飞书机器人启用加签时填
+WECHAT_WEBHOOK=               # 企业微信群机器人
+SERVERCHAN_KEY=               # Server 酱，推个人微信
+PUSHPLUS_TOKEN=               # PushPlus，推个人微信
+DINGTALK_WEBHOOK=             # 钉钉群机器人
+DINGTALK_SECRET=              # 钉钉加签密钥
+WB_LOCATION_ID=               # 指定派遣地点，不填随机
+```
+
+> 一个渠道都不配也能签到成功，只是收不到消息；失败时会在
+> `%LOCALAPPDATA%\BuddyCheckin\FAILED.txt` 留记录并尝试弹 Windows 消息，不会完全静默。
+
+### 3. 云端 Secret（ima 任务与看门狗用）
+
+Settings → Secrets and variables → Actions：
 
 | 名称 | 值 | 必填 |
 |---|---|---|
-| `WB_REFRESH_TOKEN` | 上一步导出的 refresh token 明文 | ✅ |
-| `FEISHU_WEBHOOK` | 飞书群自定义机器人 Webhook 地址 | ✅ |
-| `FEISHU_SECRET` | 飞书机器人加签密钥（若启用了签名校验） | 可选 |
-| `WECHAT_WEBHOOK` | 企业微信群机器人 Webhook 地址（推荐） | 可选 |
-| `DINGTALK_WEBHOOK` | 钉钉群机器人 Webhook 地址 | 可选 |
-| `DINGTALK_SECRET` | 钉钉机器人加签密钥（若启用了签名校验） | 可选 |
-| `SERVERCHAN_KEY` | Server 酱 Turbo 的 SendKey（推到个人微信） | 可选 |
-| `PUSHPLUS_TOKEN` | PushPlus 的 token（推到个人微信） | 可选 |
-| `WB_LOCATION_ID`（Variables） | 指定派遣地点 id；不填则随机 | 可选 |
+| `IMA_CREDENTIALS` | ima 扫码得到的 JSON（`ima_uid`/`uid_type`/`ima_guid`/`refresh_token`/`saved_at`） | ✅ |
+| `FEISHU_WEBHOOK` | 飞书群自定义机器人 Webhook 地址 | ✅（至少一个通知渠道） |
+| `FEISHU_SECRET` | 飞书机器人加签密钥 | 可选 |
+| `WECHAT_WEBHOOK` / `SERVERCHAN_KEY` / `PUSHPLUS_TOKEN` | 微信类渠道 | 可选 |
+| `DINGTALK_WEBHOOK` / `DINGTALK_SECRET` | 钉钉群机器人（加签） | 可选 |
+| `WB_REFRESH_TOKEN` | 已失效，**仅手动触发 daily.yml 才会用到**，日常不用管 | ❌ |
 
-> 通知渠道至少配一个（`FEISHU_WEBHOOK` 或其他任意一个）。微信/钉钉渠道不配就自动跳过，
-> 不影响签到；想同时收多个平台的消息就都填上，同一份结果会分别推送。
-
-### 3. 启用定时任务
-
-把仓库推到 GitHub，Settings → Actions → General 确认 Actions 已启用。
-工作流默认每天 UTC 22:00（北京时间 06:00）运行；也可在 Actions 页面手动 Run workflow 验证。
-
-> refresh token 有较长有效期（约 30 天），到期后本机重新执行一次 `export_token.py` 即可。
+> 云端配的这批 Secret 只对 ima / 看门狗生效；本机签到默认看 `.buddy-local.env`。
+> **本机没填 webhook 也没关系**：签到完成后会自动触发云端 `local_relay.yml`，
+> 用云端 Secret 代推飞书卡片（成功绿、失败红），本机不需要存任何 webhook。
+> 只有想额外加企业微信 / 钉钉 / Server酱 等渠道时，才需要在 `.buddy-local.env` 里补。
 
 ## 四、安全设计
 
-- **token 明文不入库、不进日志**：云端只从 Secret 读 refresh token；
-  所有日志/证据经 `redact()` 脱敏，JWT 与长串统一替换为 `<redacted>`。
-- **本机导出**：`export_token.py` 只在本机运行，token 从 stdin 交给 `gh`，
-  不出现在命令行参数；`--out` 时强制写到仓库外并设 0600。
+- **本机不碰 refresh token**：只读客户端当前 access token，不会打掉客户端登录态。
+- **令牌不明文落盘**：解出的 access token 用 Windows DPAPI 加密缓存在
+  `%LOCALAPPDATA%\BuddyCheckin\access_token.dpapi`，仅当前用户可解；文件设 0600。
+- **凭证不入库、不进日志**：云端凭证只存 Secret；本机 webhook 只存仓库外的
+  `.buddy-local.env`；所有日志/证据经 `redact()` 脱敏，JWT 与长串替换为 `<redacted>`。
 - **解释器动态获取**：工作流用 `command -v python3 || command -v python`，不硬编码版本号。
-- **接口名以实测为准**：见上表。
 - **猫猫失败隔离**：`do_travel()` 吞掉所有异常，签到成功即退出码 0。
+- **推送失败隔离**：任一 webhook 异常只记日志，不影响签到结论。
 
-## 五、飞书消息样式
+## 五、消息样式
 
-飞书卡片分两个区块，一眼分清：
+Buddy 日报分两个区块，凭证临期时多一个区块：
 
 - **① 签到结果**：成功/失败、动作（新签/已签跳过）、说明、连签天数、本期累计积分
-- **② 猫猫状态**：状态（空闲/旅行中/已到家）、派遣地点、旅行奖励、剩余时间、本次动作明细
+- **② 猫猫状态**：状态（空闲/旅行中/已到家）、派遣地点、旅行奖励、剩余时间、动作明细
+- **③ 凭证预警**：refresh token 剩余 ≤ 7 天 / 本机 access token 剩余 ≤ 3 天时醒目提示
+
+飞书用 interactive 卡片；企业微信 / 钉钉 / Server 酱 / PushPlus 用同一份 markdown 正文。
+ima 单独一张卡片，显示本周进度与累计算力。
 
 ## 六、验收证据
 
-`evidence/` 目录包含一次成功运行的**脱敏后原始接口返回**：
+`evidence/` 目录含一次成功运行的**脱敏后原始接口返回**：
 - `evidence/run_20261127.json`：本机实测各接口的原始返回（已脱敏）
 
-字段说明：`http_status` 是 HTTP 状态码，`raw_response_redacted` 是脱敏后的原始 JSON 返回体。
+字段：`http_status` 是 HTTP 状态码，`raw_response_redacted` 是脱敏后的原始 JSON 返回体。
 
-## 七、ima 每日算力签到
+## 七、ima 每日算力签到（云端）
 
 `.github/workflows/ima.yml` + `scripts/ima_daily.py`，每天北京时间 07:00 云端运行一次。
 
-**机制**：ima 桌面端没有"点签到"动作——每天刷新登录态时"每日登录福利"就自动到账。
-所以脚本做的是：用长期 `refresh_token` 换 2 小时有效的 access token → 查活动状态 →
-未签则 `POST /cgi-bin/daily_login_activity/check_in` → 周日再试领一次满签奖励 → 推飞书。
+**机制**：ima 桌面端没有「点签到」动作——每天刷新登录态时「每日登录福利」自动到账。
+脚本用长期 `refresh_token` 换 2 小时有效的 access token → 查活动状态 →
+未签则 `POST /cgi-bin/daily_login_activity/check_in` → 周日再试领满签奖励(type=2) → 推送。
 
-**一次性配置**：
+**凭证获取**：本机临时目录跑 `ima_recover.py --force`，微信扫码一次，把生成的
+`credentials.json` 整体作为一个 Secret 写入 `IMA_CREDENTIALS`（不入库）。
+失效时重跑扫码覆盖即可，看门狗会巡检并在失败时告警。
 
-1. Secret `IMA_CREDENTIALS`：一个 JSON 字符串，含 `ima_uid`、`uid_type`、`ima_guid`、`refresh_token`
-   四个字段（由微信扫码授权一次得到）。写法：
-   ```bash
-   # 本机临时目录运行扫码脚本，微信扫码一次
-   python ima_recover.py --force          # 生成 login_qr.png，扫码后写 credentials.json
-   # 把 credentials.json 的内容整体作为一个 Secret（不入库）
-   ```
-2. `FEISHU_WEBHOOK` / `FEISHU_SECRET` 与 Buddy 任务共用，无需重复配置。
+**安全**：凭证只存 Secret，脚本从环境变量读入内存，不落盘、不进日志；
+卡片只显示签到进度与算力累计，无任何 token。
 
-**凭证失效**：ima 的 refresh_token 有效期由服务端控制。若某天签到失败并收到 GitHub 邮件告警，
-本机重新跑一次 `ima_recover.py --force` 扫码，把新的 `credentials.json` 覆盖 `IMA_CREDENTIALS` Secret 即可。
+## 八、通知方式与「提前预警」
 
-**安全**：凭证只存 Secret，脚本从 `IMA_CREDENTIALS` 环境变量读入内存，不落盘、不进日志；
-飞书卡片只显示签到进度与算力累计，无任何 token。
+### 渠道
 
-## 八、通知方式与"提前预警"
-
-### 现有通知渠道
-
-| 渠道 | 用途 | 状态 |
-|---|---|---|
-| **飞书卡片** | 每天签到/派猫/算力的结果，分卡片展示 | ✅ 已启用 |
-| **企业微信群机器人** | 同一份结果推到企业微信群 | ✅ 已支持，配 `WECHAT_WEBHOOK` 即启用 |
-| **钉钉群机器人** | 同一份结果推到钉钉群（支持加签） | ✅ 已支持，配 `DINGTALK_WEBHOOK` 即启用 |
-| **Server 酱 / PushPlus** | 推到个人微信（二选一即可） | ✅ 已支持，配 `SERVERCHAN_KEY` / `PUSHPLUS_TOKEN` |
-| **GitHub 邮件** | 任务失败时自动发到注册邮箱 | ✅ 默认开启 |
-| **凭证预警** | 凭证快过期时在消息里醒目标红，所有渠道同步显示 | ✅ 已启用 |
+| 渠道 | 本机签到 | 云端 ima | 配置位置 |
+|---|---|---|---|
+| 飞书卡片 | ✅ 支持 | ✅ 支持 | 本机 `.buddy-local.env` / 云端 Secret |
+| 企业微信群机器人 | ✅ 支持 | ✅ 支持 | 同上 |
+| 钉钉群机器人（含加签） | ✅ 支持 | ✅ 支持 | 同上 |
+| Server 酱 / PushPlus（个人微信） | ✅ 支持 | ✅ 支持 | 同上 |
+| 本机桌面告警（FAILED.txt + 弹窗） | ✅ 兜底 | — | 无需配置 |
+| GitHub 邮件 | — | ✅ 失败默认发 | 无需配置 |
 
 ### 提前预警（已内置）
 
-- **WorkBuddy 签到凭证**：JWT 里有精确过期时间，剩余 ≤ 7 天时，飞书卡片自动多出
-  "③ 凭证预警"区块，提示重新导出更新 `WB_REFRESH_TOKEN`。
-- **ima 算力凭证**：凭证无 exp 字段，按 `saved_at` 保存日期估算，用满 45 天时提示重新扫码。
-- **签到失败**：卡片头部变红 + GitHub 邮件告警，双重提醒。
+- **云端 refresh token**：JWT 有精确 exp，剩余 ≤ 7 天时日报多出「③ 凭证预警」。
+- **本机 access token**：剩余 ≤ 3 天告警，提示打开一次客户端续期。
+- **ima 凭证**：无 exp，按 `saved_at` 估算，用满 45 天提示重新扫码。
+- **连续 5 天读不到客户端登录态**（一直吃缓存）→ 告警，提示可能客户端升级改了加密格式/进程名。
+- **令牌快照实验**：客户端换新令牌后，自动用旧快照调一次只读接口，验证「旧令牌是否立即作废」，
+  结论写进 `%LOCALAPPDATA%\BuddyCheckin\probe_result.json`。命令见恢复说明零节。
+- **云端代推（本机免填 webhook）**：本机签到完成后触发 `local_relay.yml`，由云端用 Secret
+  推飞书卡片。本机不存 webhook，也不会因为没配 `.buddy-local.env` 就静默。
+- **本机签到心跳**：`local_relay.yml` 当天的成功 run 就是「本机签到跑过了」的凭证。
+  看门狗每天 10:00 巡检这项，查不到就说明本机没开机 / 签到脚本没跑，会主动推告警。
 
-> 默认阈值 7 天 / 45 天可在脚本里改：`daily.py` 的 `days <= 7`、`ima_daily.py` 的 `age >= 45`。
+> 阈值在 `daily.py`（`days <= 7`）、`local_checkin.py`（`days_left <= 3`、`streak >= 5`）、
+> `ima_daily.py`（`age >= 45`）里改。
 
-### 微信 / 钉钉怎么开通（各加一个推送渠道）
-
-GitHub Actions 本身只会发邮件，微信/钉钉是在脚本里按配置额外调用的 webhook 推送，
-**和飞书并列、互不干扰，推送失败也不会让签到失败**。想启用哪个就配哪个 Secret：
+### 微信 / 钉钉怎么开通
 
 **① 企业微信群机器人（最推荐，和飞书一样简单）**
-1. 企业微信里建一个群（可以只有自己）→ 群设置 → 群机器人 → 添加机器人
-2. 复制 Webhook 地址（形如 `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...`）
-3. 填入 Secret `WECHAT_WEBHOOK`
+1. 企业微信建群（可只有自己）→ 群设置 → 群机器人 → 添加机器人
+2. 复制 Webhook（`https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...`）
+3. 填进 `.buddy-local.env`（本机）和/或 Secret `WECHAT_WEBHOOK`（云端 ima）
 
 **② 钉钉群机器人**
-1. 钉钉里建群 → 群设置 → 智能群助手 → 添加机器人 → 选「自定义」
-2. 安全设置选「加签」会给你一个密钥，或选「自定义关键词」填 `签到`
-3. Webhook 地址填 Secret `DINGTALK_WEBHOOK`；若用了加签，把密钥填 `DINGTALK_SECRET`
-   （若用关键词方式则不填 `DINGTALK_SECRET`，并把关键词设为 `签到`，因为消息标题含这两字）
+1. 钉钉建群 → 群设置 → 智能群助手 → 添加「自定义」机器人
+2. 安全设置选「加签」拿密钥，或选「自定义关键词」填 `签到`
+3. Webhook 填 `DINGTALK_WEBHOOK`；加签密钥填 `DINGTALK_SECRET`
+   （关键词方式不填密钥，并把关键词设为「签到」，消息标题含这两个字）
 
-**③ 推到个人微信（Server 酱 / PushPlus 二选一）**
-- Server 酱：关注「Server 酱」公众号 → 登录 sct.ftqq.com 拿 SendKey → 填 `SERVERCHAN_KEY`
-- PushPlus：关注「PushPlus 推送加」公众号 → 登录 pushplus.plus 拿 token → 填 `PUSHPLUS_TOKEN`
+**③ 个人微信（Server 酱 / PushPlus 二选一）**
+- Server 酱：关注公众号 → sct.ftqq.com 拿 SendKey → 填 `SERVERCHAN_KEY`
+- PushPlus：关注公众号 → pushplus.plus 拿 token → 填 `PUSHPLUS_TOKEN`
 
-**验证**：配好后到 Actions 页面手动 Run workflow 跑一次，日志里会逐行打印
-「企业微信推送：…」「钉钉推送：…」，收到即成功。两个定时任务（Buddy / ima）共用同一批 Secret，
-配一次两边都生效。
+**验证**：本机跑 `python scripts/local_checkin.py`（不带 `--no-push`）。
+没填 `.buddy-local.env` 时日志会显示「已触发云端代推（HTTP 204）」，随后飞书收到卡片即通；
+填了 webhook 则日志显示「飞书推送成功」。云端在 Actions 手动 Run ima 验证另一条链路。
 
-> Telegram 未内置，如需可照 `scripts/notify.py` 的模式再加一个函数即可。
+> Telegram 未内置，如需可照 `scripts/notify.py` 的模式加一个函数。
+
+## 九、故障与恢复
+
+密钥过期、换群、换电脑、仓库重建、怎么判断出事了 —— 全部看 [恢复说明.md](恢复说明.md)。
+一句话：代码和云端密钥在 GitHub 仓库，本机令牌和 webhook 在这台电脑上；
+本机签到出问题先看 `%LOCALAPPDATA%\BuddyCheckin\local.log`。
