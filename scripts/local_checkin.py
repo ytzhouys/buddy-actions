@@ -218,14 +218,48 @@ def desktop_alert(title: str, body: str) -> None:
         pass
 
 
+def relay_to_github(title: str, md: str, ok: bool) -> bool:
+    """本机不存飞书 webhook：把结果交给云端 local_relay.yml 代推飞书卡片。
+
+    这条 workflow run 同时是「今天本机签到跑过了」的心跳，供云端看门狗巡检。
+    令牌走本机 git credential（现取、不落盘），不依赖客户端登录态。
+    """
+    try:
+        import watchdog as wd
+    except Exception as exc:  # noqa: BLE001
+        log("代推模块加载失败：%s" % type(exc).__name__)
+        return False
+    token = wd.gh_token()
+    if not token:
+        log("取不到 GitHub 令牌，无法代推飞书卡片")
+        return False
+    payload = {
+        "ref": "main",
+        "inputs": {
+            "relay_title": title,
+            "relay_md_b64": base64.b64encode(md.encode("utf-8")).decode("ascii"),
+            "relay_ok": "true" if ok else "false",
+        },
+    }
+    try:
+        st = wd.api_post("/actions/workflows/local_relay.yml/dispatches", token, payload)
+        log("已触发云端代推（HTTP %s）：%s" % (st, title))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log("触发云端代推失败：%s %s" % (type(exc).__name__, str(exc)[:160]))
+        return False
+
+
 def notify_failure(title: str, body: str) -> None:
-    """失败/预警通知：有渠道就推，没有渠道就在本机显眼地留下来。"""
+    """失败/预警通知：有渠道直推 → 否则云端代推 → 都不行就本机留标记。"""
     if has_push_channel():
         try:
             daily.push_failure_alert(title, body)
             return
         except Exception as exc:  # noqa: BLE001
             log("推送告警失败：%s" % type(exc).__name__)
+    if relay_to_github(title, body, ok=False):
+        return
     desktop_alert(title, body)
 
 
@@ -297,14 +331,19 @@ def main() -> int:
 
     ok = bool(checkin.get("success"))
     if "--no-push" not in args:
-        pushed, msg = daily.push_feishu(checkin, cat, ok)
-        log(msg)
-        try:
-            title, common_md = daily.build_common_md(checkin, cat, ok)
-            for name, res in notify.push_all(title, common_md).items():
-                log("%s推送：%s" % (name, res["msg"]))
-        except Exception as exc:  # noqa: BLE001
-            log("额外渠道推送异常，已隔离：%s" % type(exc).__name__)
+        title, common_md = daily.build_common_md(checkin, cat, ok)
+        if has_push_channel():
+            pushed, msg = daily.push_feishu(checkin, cat, ok)
+            log(msg)
+            try:
+                for name, res in notify.push_all(title, common_md).items():
+                    log("%s推送：%s" % (name, res["msg"]))
+            except Exception as exc:  # noqa: BLE001
+                log("额外渠道推送异常，已隔离：%s" % type(exc).__name__)
+        else:
+            # 本机不存 webhook，交给云端代推；这条 run 也是给看门狗的心跳
+            if not relay_to_github(title, common_md, ok):
+                desktop_alert(title, common_md)
 
     evidence["summary"] = {"overall_success": ok, "checkin": daily.redact(checkin),
                            "cat": daily.redact(cat)}
