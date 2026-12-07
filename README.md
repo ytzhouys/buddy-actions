@@ -7,7 +7,8 @@
 
 | 任务 | 运行位置 | 北京时间 | 脚本 / 工作流 |
 |---|---|---|---|
-| Buddy 签到 + 派猫 | **本机** Windows 计划任务 | 每天 06:30（关机错过则开机后补跑） | `scripts/local_checkin.py` |
+| Buddy 签到 + 派猫 | **本机** Windows 计划任务（`\BuddyAuto\`） | 每天 06:30（关机错过则开机后补跑） | `scripts/local_checkin.py` |
+| 开机守护（任务自愈+补签） | **本机**启动文件夹 + HKCU Run 键 | 每次开机登录 | `scripts/buddy_guard.vbs` + `scripts/ensure_tasks.py` + `scripts/restore_tasks.ps1` |
 | 签到结果代推 + 心跳 | GitHub Actions 云端 | 由本机签到触发 | `.github/workflows/local_relay.yml` |
 | ima 算力签到 | GitHub Actions 云端 | 每天 07:00 | `.github/workflows/ima.yml` + `scripts/ima_daily.py` |
 | 巡检看门狗 | GitHub Actions 云端 | 每天 10:00，异常才告警 | `.github/workflows/watchdog.yml` + `scripts/watchdog.py` |
@@ -23,7 +24,8 @@
 **本机线（Buddy）**
 
 ```
-Windows 任务计划 BuddyDailyCheckin（每天 06:30，StartWhenAvailable 补跑）
+Windows 任务计划 \BuddyAuto\BuddyDailyCheckin（每天 06:30，StartWhenAvailable 补跑）
+   │  ↑ 任务在专用子文件夹 \BuddyAuto\，由开机守护确保存在（见下）
    │
    ├─ 1. 读正在运行的 WorkBuddy 客户端登录态，解出 access token（只读，不换 refresh token）
    │       └─ 客户端没开 / 文件被占用 → 用 DPAPI 加密的本机缓存兜底
@@ -42,6 +44,27 @@ Windows 任务计划 BuddyDailyCheckin（每天 06:30，StartWhenAvailable 补�
 Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方案都会互相顶掉。
 本机直接读客户端当前的 access token（约 28 天有效，客户端启动即续期），是唯一不需要
 「同步令牌」的做法。
+
+### 开机守护：防任务消失 / 防漏签（2026-12-07 加固）
+
+曾出现计划任务莫名消失（2026-12-06 之后两个任务都没了），导致 06:30 没签到、
+飞书无消息。加固方案：
+
+- **任务移到专用子文件夹 `\BuddyAuto\`**（原来在根路径 `\`，易被系统/优化软件清理）。
+  两个任务：`\BuddyAuto\BuddyDailyCheckin`（06:30）、`\BuddyAuto\BuddyWatchdogLocalFallback`（10:30）。
+- **开机自启双入口**：启动文件夹 `BuddyAutoGuard.vbs` + HKCU Run 键 `BuddyAutoGuard`，
+  都指向 `scripts/buddy_guard.vbs`（经 .vbs→WScript 关联静默执行，无黑窗）。
+  任一入口被清理，另一个仍生效。
+- **守护逻辑**（`scripts/ensure_tasks.py`）：开机调用 `restore_tasks.ps1` 幂等重建两个任务
+  （已存在且配置正确则跳过；根路径旧任务会被清掉）；再读当天 `local.log` 判断是否已签，
+  已过 07:00 且当天无签到记录才补跑 `local_checkin.py`（幂等，不会重复推卡）。
+- **Python 路径用通配探测**：VBS 和 ps1 都从 `~/.workbuddy/binaries/python/versions/*/` 找
+  最新 pythonw/python，客户端升级换版本号后不会失效。
+- 守护日志：`%LOCALAPPDATA%\BuddyCheckin\guard.log`。
+
+> 注：`schtasks.exe` 在本机被安全策略拦截，任务查询/重建一律用 PowerShell 的
+> `Get-ScheduledTask` / `Register-ScheduledTask`，或跑 `scripts/restore_tasks.ps1`。
+> ps1 必须是 **UTF-8 BOM** 编码（PowerShell 5.1 会按 GBK 读无 BOM 的 UTF-8，中文会乱码）。
 
 ## 二、真实接口（以本机 app.asar 代码 + 实测请求返回为准）
 
