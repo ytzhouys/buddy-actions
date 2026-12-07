@@ -329,7 +329,7 @@ def feishu_sign(secret: str, timestamp: int) -> str:
     return base64.b64encode(hmac_code).decode("utf-8")
 
 
-def push_feishu(checkin: dict, cat: dict, ok: bool) -> tuple[bool, str]:
+def push_feishu(checkin: dict, cat: dict, ok: bool, growth: dict | None = None) -> tuple[bool, str]:
     webhook = os.environ.get("FEISHU_WEBHOOK", "").strip()
     if not webhook:
         return False, "未配置 FEISHU_WEBHOOK，跳过推送"
@@ -363,7 +363,20 @@ def push_feishu(checkin: dict, cat: dict, ok: bool) -> tuple[bool, str]:
         {"tag": "markdown", "content": "### ② 猫猫状态\n" + "\n".join(cat_lines)},
     ]
 
-    # ③ 凭证预警：refresh token 剩余不足 7 天时提醒更新 Secret
+    # ③ 成长计划（连登领奖 / 任务领奖 / 开盲盒 / 抽奖）
+    if growth:
+        g_lines = list(growth.get("lines") or [])
+        for act in growth.get("actions") or []:
+            g_lines.append("- " + act)
+        for err in growth.get("errors") or []:
+            g_lines.append("- ⚠️ " + err)
+        if not g_lines:
+            g_lines.append("无变化")
+        elements.append({"tag": "hr"})
+        elements.append({"tag": "markdown", "content":
+            "### ③ 成长计划\n" + "\n".join(g_lines)})
+
+    # 凭证预警：refresh token 剩余不足 7 天时提醒更新 Secret
     days_raw = os.environ.get("WB_TOKEN_DAYS", "")
     if days_raw:
         try:
@@ -450,7 +463,7 @@ def push_failure_alert(title: str, reason: str) -> None:
 
 
 # ---------------------------------------------------------------- 微信/钉钉通用正文
-def build_common_md(checkin: dict, cat: dict, ok: bool) -> tuple[str, str]:
+def build_common_md(checkin: dict, cat: dict, ok: bool, growth: dict | None = None) -> tuple[str, str]:
     """构造微信/钉钉通用 markdown（内容与飞书卡片一致）。"""
     title = "Buddy 加油站日报 · %s" % now_cst()
     ck_icon = "✅" if checkin.get("success") else "❌"
@@ -476,7 +489,17 @@ def build_common_md(checkin: dict, cat: dict, ok: bool) -> tuple[str, str]:
         cat_lines.append("- %s" % action)
 
     sections = [("① 签到结果", ck_lines), ("② 猫猫状态", cat_lines)]
-    # ③ 凭证预警：refresh token 剩余不足 7 天时提醒更新 Secret
+    # ③ 成长计划
+    if growth:
+        g_lines = list(growth.get("lines") or [])
+        for act in growth.get("actions") or []:
+            g_lines.append("- " + act)
+        for err in growth.get("errors") or []:
+            g_lines.append("- ⚠️ " + err)
+        if not g_lines:
+            g_lines.append("无变化")
+        sections.append(("③ 成长计划", g_lines))
+    # 凭证预警：refresh token 剩余不足 7 天时提醒更新 Secret
     days_raw = os.environ.get("WB_TOKEN_DAYS", "")
     if days_raw:
         try:
