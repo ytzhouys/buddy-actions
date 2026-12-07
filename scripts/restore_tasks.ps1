@@ -1,0 +1,76 @@
+﻿# 幂等重建 Buddy 签到计划任务到专用子文件夹 \BuddyAuto\
+# 由开机守护 ensure_tasks.py 调用；也可手动运行。重复运行不会重复建任务。
+$ErrorActionPreference = 'Stop'
+
+$workdir = Split-Path -Parent $PSScriptRoot
+$startupScript = Join-Path $PSScriptRoot 'local_checkin.py'
+$watchdogScript = Join-Path $PSScriptRoot 'watchdog.py'
+$folder = '\BuddyAuto\'
+
+# 找 python.exe：优先 WorkBuddy 内置（版本号用通配，避开升级失效），再退回 PATH
+$py = $null
+$pyCandidates = @(
+    (Join-Path $env:USERPROFILE '.workbuddy\binaries\python\versions\*\python.exe'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy\versions\*\resources\python\python.exe')
+)
+foreach ($pattern in $pyCandidates) {
+    $hits = Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+    if ($hits) { $py = $hits[0].FullName; break }
+}
+if (-not $py) {
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd) { $py = $cmd.Source }
+}
+if (-not $py -or -not (Test-Path $py)) { throw '找不到 python.exe，无法重建计划任务' }
+Write-Output ("Python: {0}" -f $py)
+
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+
+function Ensure-Task {
+    param(
+        [string]$Name,
+        [string]$ScriptPath,
+        [string]$Arguments,
+        [string]$At,
+        [int]$TimeoutMin,
+        [string]$Description
+    )
+    $taskPath = $folder + $Name
+
+    # 1) 清掉根路径旧任务（历史遗留，容易被清理/重复触发）
+    $legacy = Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($legacy) {
+        Unregister-ScheduledTask -TaskName $Name -TaskPath '\' -Confirm:$false
+        Write-Output ("  已移除根路径旧任务: \{0}" -f $Name)
+    }
+
+    $argLine = '`"{0}`"' -f $ScriptPath
+    if ($Arguments) { $argLine += ' {0}' -f $Arguments }
+
+    $existing = Get-ScheduledTask -TaskName $Name -TaskPath $folder -ErrorAction SilentlyContinue
+    if ($existing) {
+        $act = $existing.Actions[0]
+        $actOk = ($act.Execute -eq $py) -and ($act.Arguments -eq $argLine)
+        $trgOk = $false
+        foreach ($tr in $existing.Triggers) {
+            if ($tr.StartBoundary -and $tr.StartBoundary.Contains('T' + $At)) { $trgOk = $true }
+        }
+        if ($actOk -and $trgOk -and $existing.State -eq 'Ready') {
+            Write-Output ("  已存在且正确: {0}{1} ({2})" -f $folder, $Name, $At)
+            return
+        }
+        Unregister-ScheduledTask -TaskName $Name -TaskPath $folder -Confirm:$false
+        Write-Output ("  配置有变，重建: {0}{1}" -f $folder, $Name)
+    }
+
+    $action = New-ScheduledTaskAction -Execute $py -Argument $argLine -WorkingDirectory $workdir
+    $trigger = New-ScheduledTaskTrigger -Daily -At $At
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes $TimeoutMin)
+    Register-ScheduledTask -TaskName $Name -TaskPath $folder -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description $Description | Out-Null
+    Write-Output ("  已创建: {0}{1} ({2})" -f $folder, $Name, $At)
+}
+
+Write-Output "=== 确保 Buddy 签到任务位于 $folder ==="
+Ensure-Task -Name 'BuddyDailyCheckin' -ScriptPath $startupScript -Arguments '' -At '06:30' -TimeoutMin 15 -Description 'Buddy 加油站每日签到+派猫（本机执行，读客户端登录态，结果经云端代推飞书）。每天06:30。'
+Ensure-Task -Name 'BuddyWatchdogLocalFallback' -ScriptPath $watchdogScript -Arguments '--ensure-watchdog' -At '10:30' -TimeoutMin 10 -Description '签到看门狗本机兜底：确认云端看门狗已运行，未运行则补触发。每天10:30。'
+Write-Output "=== 完成 ==="
