@@ -330,10 +330,23 @@ def main() -> int:
     log("猫猫：%s / %s" % (cat.get("state_text"), "; ".join(cat.get("actions") or [])))
 
     ok = bool(checkin.get("success"))
+
+    # 成长计划（连登领奖/任务领奖/开盲盒/抽奖）：失败隔离，不影响签到结论
+    growth = None
+    if "--no-growth" not in args:
+        try:
+            import growth_center
+            growth = growth_center.run(at)
+            log("成长计划：%s动作，%s错误" % (len(growth["actions"]), len(growth["errors"])))
+        except Exception as exc:  # noqa: BLE001
+            log("成长计划执行异常（已隔离）：%s" % type(exc).__name__)
+            growth = {"ok": False, "lines": [], "actions": [],
+                      "errors": ["执行异常：%s" % type(exc).__name__]}
+
     if "--no-push" not in args:
-        title, common_md = daily.build_common_md(checkin, cat, ok)
+        title, common_md = daily.build_common_md(checkin, cat, ok, growth=growth)
         if has_push_channel():
-            pushed, msg = daily.push_feishu(checkin, cat, ok)
+            pushed, msg = daily.push_feishu(checkin, cat, ok, growth=growth)
             log(msg)
             try:
                 for name, res in notify.push_all(title, common_md).items():
