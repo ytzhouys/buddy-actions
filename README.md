@@ -8,6 +8,7 @@
 | 任务 | 运行位置 | 北京时间 | 脚本 / 工作流 |
 |---|---|---|---|
 | Buddy 签到 + 派猫 | **本机** Windows 计划任务（`\BuddyAuto\`） | 每天 06:30（关机错过则开机后补跑） | `scripts/local_checkin.py` |
+| 成长计划（连登领奖/盲盒/抽奖） | **本机**，随签到一起跑 | 每天 06:30 | `scripts/growth_center.py` |
 | 开机守护（任务自愈+补签） | **本机**启动文件夹 + HKCU Run 键 | 每次开机登录 | `scripts/buddy_guard.vbs` + `scripts/ensure_tasks.py` + `scripts/restore_tasks.ps1` |
 | 签到结果代推 + 心跳 | GitHub Actions 云端 | 由本机签到触发 | `.github/workflows/local_relay.yml` |
 | ima 算力签到 | GitHub Actions 云端 | 每天 07:00 | `.github/workflows/ima.yml` + `scripts/ima_daily.py` |
@@ -31,11 +32,26 @@ Windows 任务计划 \BuddyAuto\BuddyDailyCheckin（每天 06:30，StartWhenAvai
    │       └─ 客户端没开 / 文件被占用 → 用 DPAPI 加密的本机缓存兜底
    ├─ 2. 签到：POST checkin-activity-status 查状态 → 未签则 POST daily-checkin
    ├─ 3. 派猫：GET travel/status → arrived 先 claim 领积分 → idle 且今日未派则 depart
-   ├─ 4. 推送（三级兜底）：配了 .buddy-local.env → 本机直推所有已配渠道
+   ├─ 4. 成长计划（growth_center.py，失败隔离）：连登 7/14/28 天档领奖 →
+   │      任务领奖 → 能量够则开盲盒（每天最多1次）→ 有次数则抽奖
+   │      全幂等：可领才领、够能量才开，不重复消耗；不换 Buddy 展示、不填收货地址
+   ├─ 5. 推送（三级兜底）：配了 .buddy-local.env → 本机直推所有已配渠道
    │       ├─ 没配 → 触发云端 local_relay.yml，用云端 Secret 代推飞书卡片（默认路径）
    │       └─ 代推也失败 → 只写本机日志，留 FAILED.txt + 弹窗，不会完全静默
-   └─ 5. 退出码只看签到；猫猫异常被隔离，不影响整体成功
+   └─ 6. 退出码只看签到；猫猫/成长计划异常被隔离，不影响整体成功
 ```
+
+**成长计划接口**（2026-12-07 从 `www.workbuddy.cn/profile/growth-center` 的 H5 JS 实测提取，
+全部走 `www.workbuddy.cn` + 本机 access token，与签到共用登录态）：
+
+- `GET /activity/growth/streak` — 连登状态/各档位领取状态
+- `POST /activity/growth/redeem` `{tier, client_token}` — 领连登 7/14/28 天档（能量/补签卡/抽奖次数）
+- `POST /activity/growth/tasks/{code}/claim` — 领已完成任务奖励
+- `GET /activity/growth/buddy/quota` — 能量余额/开盒成本
+- `POST /activity/growth/buddy/open` `{count:1}` — 开盲盒抽 Buddy
+- `POST /activity/growth/lottery/draw` `{client_token}` — 抽奖
+- 单独运行：`python scripts/growth_center.py`（`--dry-run` 只查不执行）；
+  签到里跳过：`python scripts/local_checkin.py --no-growth`
 
 **云端线（ima）**：用独立的 `IMA_CREDENTIALS` 凭证刷新登录态 → 查活动 → 领每日算力 →
 周日试领满签奖励 → 推飞书等渠道。它和本机客户端**不共用**登录态，所以能稳定跑在云端。
