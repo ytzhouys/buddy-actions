@@ -363,6 +363,20 @@ def push_feishu(checkin: dict, cat: dict, ok: bool, growth: dict | None = None) 
         {"tag": "markdown", "content": "### ② 猫猫状态\n" + "\n".join(cat_lines)},
     ]
 
+    # 实物奖待填地址：放最前面，避免被日报其它内容淹没
+    pending = list((growth or {}).get("pending") or [])
+    if pending:
+        p_lines = ["**抽中实物奖后需填写收货地址，提交后不可修改**"]
+        for w in pending:
+            name = w.get("prize_name") or "实物奖"
+            url = w.get("url") or ""
+            p_lines.append("- %s：%s" % (
+                name, "[点此填写收货地址](%s)" % url if url else
+                "成长中心 → 我的奖品 → 填写收货地址"))
+        elements.insert(0, {"tag": "markdown", "content":
+            "### 🚨 实物奖待填收货地址\n" + "\n".join(p_lines)})
+        elements.insert(1, {"tag": "hr"})
+
     # ③ 成长计划（连登领奖 / 任务领奖 / 开盲盒 / 抽奖）
     if growth:
         g_lines = list(growth.get("lines") or [])
@@ -397,7 +411,7 @@ def push_feishu(checkin: dict, cat: dict, ok: bool, growth: dict | None = None) 
         "card": {
             "config": {"wide_screen_mode": True},
             "header": {"title": {"tag": "plain_text", "content": title},
-                       "template": "green" if ok else "red"},
+                       "template": "red" if not ok else ("orange" if pending else "green")},
             "elements": elements,
         },
     }
@@ -422,29 +436,19 @@ def push_feishu(checkin: dict, cat: dict, ok: bool, growth: dict | None = None) 
         return False, "飞书推送失败：%s" % str(exc)[:200]
 
 
-# ---------------------------------------------------------------- 失败告警
-def push_failure_alert(title: str, reason: str) -> None:
-    """签到在推送前就失败退出时，也推一张红色告警卡片，避免飞书静默。
-
-    失败不影响脚本退出码。仅在配置了 FEISHU_WEBHOOK 时生效。
-    """
+# ---------------------------------------------------------------- 通用告警卡片
+def push_alert(title: str, body: str, template: str = "orange") -> tuple[bool, str]:
+    """通用飞书卡片：中奖提醒等非失败场景也走这条通道。"""
     webhook = os.environ.get("FEISHU_WEBHOOK", "").strip()
     if not webhook:
-        log("未配置 FEISHU_WEBHOOK，跳过失败告警")
-        return
-    lines = [
-        "### ❌ Buddy 签到异常",
-        "**时间**：%s" % now_cst(),
-        "**原因**：%s" % reason,
-        "",
-        "请检查 Secret `WB_REFRESH_TOKEN` 是否到期，或到 GitHub Actions 页面查看失败日志。",
-    ]
+        return False, "未配置 FEISHU_WEBHOOK，跳过推送"
     card = {
         "msg_type": "interactive",
         "card": {
             "config": {"wide_screen_mode": True},
-            "header": {"title": {"tag": "plain_text", "content": title}, "template": "red"},
-            "elements": [{"tag": "markdown", "content": "\n".join(lines)}],
+            "header": {"title": {"tag": "plain_text", "content": title},
+                       "template": template},
+            "elements": [{"tag": "markdown", "content": body}],
         },
     }
     secret = os.environ.get("FEISHU_SECRET", "").strip()
@@ -452,14 +456,34 @@ def push_failure_alert(title: str, reason: str) -> None:
         ts = int(time.time())
         card["timestamp"] = str(ts)
         card["sign"] = feishu_sign(secret, ts)
-    req = urllib.request.Request(webhook, data=json.dumps(card, ensure_ascii=False).encode(), method="POST")
+    req = urllib.request.Request(
+        webhook, data=json.dumps(card, ensure_ascii=False).encode("utf-8"), method="POST")
     req.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
-            body = json.loads(r.read().decode("utf-8", "replace"))
-        log("失败告警已推送飞书（code=%s）" % body.get("code"))
+            resp = json.loads(r.read().decode("utf-8", "replace"))
+        if resp.get("code") in (0, None) and resp.get("StatusCode", 0) == 0:
+            return True, "飞书卡片推送成功"
+        return False, "飞书返回：%s" % json.dumps(redact(resp), ensure_ascii=False)[:300]
     except Exception as exc:  # noqa: BLE001
-        log("失败告警推送异常：%s %s" % (type(exc).__name__, str(exc)[:120]))
+        return False, "飞书卡片推送失败：%s" % str(exc)[:200]
+
+
+# ---------------------------------------------------------------- 失败告警
+def push_failure_alert(title: str, reason: str) -> None:
+    """签到在推送前就失败退出时，也推一张红色告警卡片，避免飞书静默。
+
+    失败不影响脚本退出码。仅在配置了 FEISHU_WEBHOOK 时生效。
+    """
+    lines = [
+        "### ❌ Buddy 签到异常",
+        "**时间**：%s" % now_cst(),
+        "**原因**：%s" % reason,
+        "",
+        "请检查 Secret `WB_REFRESH_TOKEN` 是否到期，或到 GitHub Actions 页面查看失败日志。",
+    ]
+    pushed, msg = push_alert(title, "\n".join(lines), template="red")
+    log("失败告警已推送飞书" if pushed else "失败告警推送异常：%s" % msg)
 
 
 # ---------------------------------------------------------------- 微信/钉钉通用正文
@@ -489,6 +513,17 @@ def build_common_md(checkin: dict, cat: dict, ok: bool, growth: dict | None = No
         cat_lines.append("- %s" % action)
 
     sections = [("① 签到结果", ck_lines), ("② 猫猫状态", cat_lines)]
+    # 实物奖待填收货地址：置顶，直到奖品状态变为 claimed
+    pending = list((growth or {}).get("pending") or [])
+    if pending:
+        p_lines = ["抽中实物奖后需填写收货地址，提交后不可修改"]
+        for w in pending:
+            name = w.get("prize_name") or "实物奖"
+            url = w.get("url") or ""
+            p_lines.append("- %s：%s" % (
+                name, "点此填写收货地址：%s" % url if url else
+                "成长中心 → 我的奖品 → 填写收货地址"))
+        sections.insert(0, ("🚨 实物奖待填收货地址", p_lines))
     # ③ 成长计划
     if growth:
         g_lines = list(growth.get("lines") or [])
