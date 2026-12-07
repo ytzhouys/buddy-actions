@@ -8,7 +8,8 @@ r"""WorkBuddy 成长计划自动化：连登领奖 / 任务领奖 / 开盲盒 / 
 设计要点：
   * 幂等：动作前先查状态，可领才领、够能量才开盒、有次数才抽，绝不重复消耗。
   * 失败隔离：单个动作异常不影响其它动作，也不影响主签到。
-  * 不主动换 Buddy 展示（抽到的进收藏），不填抽奖收货地址（需用户自己决定）。
+  * 不主动换 Buddy 展示（抽到的进收藏），不代填收货地址（需用户自己决定）；
+    抽中实物奖会即时告警，并在每天日报里持续提醒，直到该奖项 status 变为 claimed。
 
 用法：
   python scripts/growth_center.py              # 单独运行
@@ -32,6 +33,13 @@ BASE = daily.TRAVEL_BASE  # https://www.workbuddy.cn
 TIERS = ("7d", "14d", "28d")
 TIER_CN = {"7d": "7天", "14d": "14天", "28d": "28天"}
 
+# 实物奖（待填收货地址）从 H5 实测：/activity/growth/lottery/rewards
+# item 字段：id / prize_name / status(pending|claimed) / draw_uuid / created_at
+REWARDS_PATH = "/activity/growth/lottery/rewards?page=%d&page_size=50"
+# 前端填地址入口：config 里 GROWTH_CENTER_REWARDS = "/growth-center/rewards"，
+# 页面基路径 "/profile"，lottery 中奖弹窗跳 "?tab=shipping&rewardId=<id>"
+SHIPPING_URL = BASE + "/profile/growth-center/rewards?tab=shipping&rewardId=%s"
+
 
 def log(msg: str) -> None:
     stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
@@ -54,11 +62,55 @@ def post(token: str, path: str, payload: dict | None = None) -> dict:
     return body.get("data") or {}
 
 
+def is_physical(data: dict) -> bool:
+    """识别实物奖：抽奖返回与奖品列表的字段名不完全一致，做兼容。"""
+    if str(data.get("prize_type") or "").lower() in ("physical", "goods", "merchandise"):
+        return True
+    if data.get("is_physical") is True or data.get("physical") is True:
+        return True
+    name = str(data.get("prize_name") or data.get("reward_name") or "")
+    return any(k in name for k in ("实物", "冰箱贴", "胸针", "杯子", "周边"))
+
+
+def pending_physical(token: str) -> list[dict]:
+    """只读查询尚未填写收货地址的实物奖（status != claimed）。"""
+    out: list[dict] = []
+    for page in range(1, 4):  # 最多 150 条，足够覆盖活动期
+        data = get(token, REWARDS_PATH % page)
+        items = data.get("items") or []
+        for item in items:
+            status = str(item.get("status") or "").lower()
+            if status == "claimed":
+                continue
+            rid = item.get("id") or item.get("reward_id")
+            out.append({
+                "reward_id": rid,
+                "prize_name": item.get("prize_name") or "实物奖",
+                "status": status or "pending",
+                "url": SHIPPING_URL % rid if rid else "",
+                "created_at": item.get("created_at"),
+            })
+        if len(items) < int(data.get("page_size") or 50):
+            break
+    return out
+
+
+def format_pending(win: dict) -> str:
+    """日报里的一行提醒；带 rewardId 时给直达填写链接。"""
+    name = win.get("prize_name") or "实物奖"
+    url = win.get("url") or ""
+    if url:
+        return "🚨 实物奖待填收货地址：%s → %s" % (name, url)
+    return "🚨 实物奖待填收货地址：%s（成长中心 → 我的奖品）" % name
+
+
 def run(token: str, dry_run: bool = False) -> dict:
     """执行全部成长计划动作。返回 {ok, lines, actions, errors}。"""
     lines: list[str] = []
     actions: list[str] = []
     errors: list[str] = []
+    physical_wins: list[dict] = []   # 本次新中的实物奖，用于即时告警
+    pending: list[dict] = []         # 历史上所有未填地址的实物奖，用于持续提醒
 
     def safe(name: str, fn):
         try:
@@ -165,10 +217,33 @@ def run(token: str, dry_run: bool = False) -> dict:
         # 返回结构随活动变化，尽量提取可读信息
         prize = data.get("prize_name") or data.get("name") or data.get("reward_name")
         act = "抽奖：已抽%s" % ("，获得 %s" % prize if prize else "（结果见成长中心）")
+        if is_physical(data):
+            rid = data.get("reward_id") or data.get("id") or data.get("rewardId")
+            win = {
+                "reward_id": rid,
+                "prize_name": prize or "实物奖",
+                "url": SHIPPING_URL % rid if rid else "",
+                "created_at": daily.now_cst(),
+            }
+            physical_wins.append(win)
+            act += " 🎁 实物奖！需尽快填写收货地址"
+            log("🚨 抽奖中实物奖：%s，请填收货地址" % win["prize_name"])
         actions.append(act)
         log(act)
 
     safe("抽奖", do_draw)
+
+    # ---- 5) 待填收货地址的实物奖（含历史遗漏，填完后自动消失）
+    def do_pending_prizes():
+        nonlocal pending
+        pending = pending_physical(token)
+        for win in pending:
+            line = format_pending(win)
+            lines.append(line)
+            log("🚨 " + line)
+        return pending
+
+    safe("查询待填收货地址实物奖", do_pending_prizes)
 
     # ---- 收尾：刷新最终状态写入 lines
     def final_state():
@@ -179,7 +254,8 @@ def run(token: str, dry_run: bool = False) -> dict:
     safe("查询最终状态", final_state)
 
     ok = not errors
-    return {"ok": ok, "lines": lines, "actions": actions, "errors": errors}
+    return {"ok": ok, "lines": lines, "actions": actions, "errors": errors,
+            "physical_wins": physical_wins, "pending": pending}
 
 
 def main() -> int:
@@ -197,6 +273,12 @@ def main() -> int:
         log("  " + line)
     for act in res["actions"]:
         log("  ✓ " + act)
+    if res["physical_wins"] and not dry:
+        try:
+            import local_checkin
+            local_checkin.notify_physical_win(res["physical_wins"])
+        except Exception as exc:  # noqa: BLE001 - 提醒失败不影响主流程
+            log("中奖提醒推送异常（已隔离）：%s" % type(exc).__name__)
     log("=== 完成：%s动作，%s错误 ===" % (len(res["actions"]), len(res["errors"])))
     return 0 if res["ok"] else 1
 
