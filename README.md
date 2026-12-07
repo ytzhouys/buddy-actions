@@ -34,7 +34,8 @@ Windows 任务计划 \BuddyAuto\BuddyDailyCheckin（每天 06:30，StartWhenAvai
    ├─ 3. 派猫：GET travel/status → arrived 先 claim 领积分 → idle 且今日未派则 depart
    ├─ 4. 成长计划（growth_center.py，失败隔离）：连登 7/14/28 天档领奖 →
    │      任务领奖 → 能量够则开盲盒（每天最多1次）→ 有次数则抽奖
-   │      全幂等：可领才领、够能量才开，不重复消耗；不换 Buddy 展示、不填收货地址
+   │      全幂等：可领才领、够能量才开，不重复消耗；不换 Buddy 展示、不代填收货地址
+   │      → 抽中实物奖即时告警；每天查待填奖项，填完前日报始终置顶提醒
    ├─ 5. 推送（三级兜底）：配了 .buddy-local.env → 本机直推所有已配渠道
    │       ├─ 没配 → 触发云端 local_relay.yml，用云端 Secret 代推飞书卡片（默认路径）
    │       └─ 代推也失败 → 只写本机日志，留 FAILED.txt + 弹窗，不会完全静默
@@ -49,7 +50,13 @@ Windows 任务计划 \BuddyAuto\BuddyDailyCheckin（每天 06:30，StartWhenAvai
 - `POST /activity/growth/tasks/{code}/claim` — 领已完成任务奖励
 - `GET /activity/growth/buddy/quota` — 能量余额/开盒成本
 - `POST /activity/growth/buddy/open` `{count:1}` — 开盲盒抽 Buddy
-- `POST /activity/growth/lottery/draw` `{client_token}` — 抽奖
+- `POST /activity/growth/lottery/draw` `{client_token}` — 抽奖（返回 `prize_type`，实物为 `physical`）
+- `GET /activity/growth/lottery/rewards?page=1&page_size=50` — 实物奖列表：`id`/`prize_name`/`status`
+- `GET /activity/growth/lottery/rewards/{id}/address` — 查该奖项是否已填收件信息（只读）
+- **实物奖提醒**：抽中 `physical` 立即推橙色告警卡片；每次运行都查 `status != claimed`
+  的奖项并在日报置顶提醒（带 `rewardId` 直达链接），直到用户自己填完地址。
+  填写入口：`https://www.workbuddy.cn/profile/growth-center/rewards?tab=shipping&rewardId=<id>`。
+  不自动提交地址——收件信息提交后不可修改，必须由本人确认。
 - 单独运行：`python scripts/growth_center.py`（`--dry-run` 只查不执行）；
   签到里跳过：`python scripts/local_checkin.py --no-growth`
 
