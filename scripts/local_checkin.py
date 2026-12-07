@@ -263,6 +263,33 @@ def notify_failure(title: str, body: str) -> None:
     desktop_alert(title, body)
 
 
+def notify_physical_win(wins: list[dict]) -> None:
+    """抽中实物奖时即时提醒填收货地址；不代填，提交后不可修改。"""
+    lines = [
+        "### 🎁 抽中实物奖 · 请填写收货地址",
+        "**时间**：%s" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "实物奖品需自行填写收件信息，提交后不可修改。",
+    ]
+    for w in wins:
+        name = w.get("prize_name") or "实物奖"
+        url = w.get("url") or ""
+        lines.append("- %s：%s" % (
+            name, "[点此填写收货地址](%s)" % url if url else
+            "成长中心 → 我的奖品 → 填写收货地址"))
+    lines.append("")
+    lines.append("通用入口：%s/profile/growth-center/rewards?tab=shipping" % daily.TRAVEL_BASE)
+    body = "\n".join(lines)
+    title = "🎁 成长计划中奖 · 需填收货地址"
+    if has_push_channel():
+        pushed, msg = daily.push_alert(title, body, template="orange")
+        log("中奖提醒：%s" % msg)
+        if pushed:
+            return
+    if relay_to_github(title, body, ok=True):
+        return
+    desktop_alert(title, body)
+
+
 def main() -> int:
     load_env_file()
     args = set(sys.argv[1:])
@@ -344,6 +371,8 @@ def main() -> int:
                       "errors": ["执行异常：%s" % type(exc).__name__]}
 
     if "--no-push" not in args:
+        if growth and growth.get("physical_wins"):
+            notify_physical_win(growth["physical_wins"])
         title, common_md = daily.build_common_md(checkin, cat, ok, growth=growth)
         if has_push_channel():
             pushed, msg = daily.push_feishu(checkin, cat, ok, growth=growth)
