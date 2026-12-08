@@ -94,6 +94,25 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 > 任务 `LastTaskResult=2`、日志无记录。正确写法是 `'"{0}"'`。
 > 排查直接看 `(Get-ScheduledTask -TaskPath '\BuddyAuto\' -TaskName 'BuddyDailyCheckin').Actions[0].Arguments`。
 
+### 任务退出码告警（2026-12-08 加）
+
+签到脚本只在**自己跑起来之后**才能报错。12-07 那次的任务参数多了反引号，Python 连脚本都没打开，
+`local_checkin.py` 里的 `notify_failure()` 一句都没执行到；而日报是 09:13 补签后发的，看着一切正常。
+所以必须有人去读 Windows 任务计划自己的执行结果。
+
+- 新增 `scripts/task_health.py`：用 `Get-ScheduledTaskInfo` 读 `\BuddyAuto\BuddyDailyCheckin` 的
+  `LastRunTime` / `LastTaskResult` / `NumberOfMissedRuns`，按退出码判定：
+  `0` 正常；`267011` 从未运行；`267009/267010` 正在运行；其他 → 异常告警（带退出码人话解释）。
+- 两个接入点（**都不改任务参数**，避免再去踩参数坑）：
+  1. `ensure_tasks.py` 开机守护收尾：先读**重建前**的快照（重建会把 `LastTaskResult` 清零），
+     再在补签之后核对一遍，退出码非 0 就告警。
+  2. `watchdog.py --ensure-watchdog`（10:30 兜底任务）开头：检查 + 今天还没签就顺手补签，
+     补签结果一起写进告警。这样「机器整天不重启」也不会只等你主动问。
+- 误报抑制：任务被重建后 `LastTaskResult` 会变回 `267011`，所以「从未运行/读不到」只有在
+  **今天确实没有签到记录**且已过 08:00 时才告警；同日同状态只推一次（状态存 `task_health.json`）。
+- 日志：`%LOCALAPPDATA%\BuddyCheckin\task_health.log`；手动跑 `python scripts/task_health.py --check`
+  只看状态不推送。
+
 ## 二、真实接口（以本机 app.asar 代码 + 实测请求返回为准）
 
 | 用途 | 方法 | 路径 | 基址 |
