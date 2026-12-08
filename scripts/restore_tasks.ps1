@@ -74,4 +74,47 @@ function Ensure-Task {
 Write-Output "=== 确保 Buddy 签到任务位于 $folder ==="
 Ensure-Task -Name 'BuddyDailyCheckin' -ScriptPath $startupScript -Arguments '' -At '06:30' -TimeoutMin 15 -Description 'Buddy 加油站每日签到+派猫（本机执行，读客户端登录态，结果经云端代推飞书）。每天06:30。'
 Ensure-Task -Name 'BuddyWatchdogLocalFallback' -ScriptPath $watchdogScript -Arguments '--ensure-watchdog' -At '10:30' -TimeoutMin 10 -Description '签到看门狗本机兜底：确认云端看门狗已运行，未运行则补触发。每天10:30。'
+
+# 猫出门 1~4 小时，签到脚本只在早上跑一次，归来时没人领 →「领取礼物」按钮会亮一整天。
+# 07:00-23:00 每小时跑一次轻量幂等检查，state=arrived 才领，无事静默。
+function Ensure-HourlyTask {
+    param(
+        [string]$Name,
+        [string]$ScriptPath,
+        [int[]]$Hours,
+        [string]$Description
+    )
+    $taskPath = $folder + $Name
+    $legacy = Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($legacy) {
+        Unregister-ScheduledTask -TaskName $Name -TaskPath '\' -Confirm:$false
+        Write-Output ("  已移除根路径旧任务: \{0}" -f $Name)
+    }
+
+    $argLine = '"{0}"' -f $ScriptPath
+    $triggers = @()
+    foreach ($h in $Hours) {
+        $triggers += New-ScheduledTaskTrigger -Daily -At ("{0:D2}:00" -f $h)
+    }
+
+    $existing = Get-ScheduledTask -TaskName $Name -TaskPath $folder -ErrorAction SilentlyContinue
+    if ($existing) {
+        $act = $existing.Actions[0]
+        $actOk = ($act.Execute -eq $py) -and ($act.Arguments -eq $argLine)
+        $trgOk = ($existing.Triggers.Count -eq $Hours.Count)
+        if ($actOk -and $trgOk -and $existing.State -eq 'Ready') {
+            Write-Output ("  已存在且正确: {0}{1} ({2}个触发点)" -f $folder, $Name, $Hours.Count)
+            return
+        }
+        Unregister-ScheduledTask -TaskName $Name -TaskPath $folder -Confirm:$false
+        Write-Output ("  配置有变，重建: {0}{1}" -f $folder, $Name)
+    }
+
+    $action = New-ScheduledTaskAction -Execute $py -Argument $argLine -WorkingDirectory $workdir
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+    Register-ScheduledTask -TaskName $Name -TaskPath $folder -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Description $Description | Out-Null
+    Write-Output ("  已创建: {0}{1} ({2}个触发点)" -f $folder, $Name, $Hours.Count)
+}
+
+Ensure-HourlyTask -Name 'BuddyTravelClaim' -ScriptPath (Join-Path $PSScriptRoot 'travel_claim.py') -Hours (7..23) -Description '猫猫旅行归来自动领取积分（对应成长计划「领取礼物」按钮）。每天07:00-23:00每小时一次，仅state=arrived时领取，幂等静默。'
 Write-Output "=== 完成 ==="
