@@ -44,7 +44,8 @@ function Ensure-Task {
         Write-Output ("  已移除根路径旧任务: \{0}" -f $Name)
     }
 
-    $argLine = '`"{0}`"' -f $ScriptPath
+    # 注意：单引号内反引号不是转义符，会把 ` 写进参数导致 python 找不到脚本（exit 2）
+    $argLine = '"{0}"' -f $ScriptPath
     if ($Arguments) { $argLine += ' {0}' -f $Arguments }
 
     $existing = Get-ScheduledTask -TaskName $Name -TaskPath $folder -ErrorAction SilentlyContinue
