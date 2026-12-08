@@ -108,8 +108,9 @@ def signed_today() -> bool:
 
 def run_checkin() -> bool:
     py = sys.executable
+    note = "今日 06:30 定时任务未成功，本卡片由开机守护补签（详见 guard.log）"
     try:
-        r = subprocess.run([py, CHECKIN_PY], cwd=WORKDIR,
+        r = subprocess.run([py, CHECKIN_PY, "--note", note], cwd=WORKDIR,
                            capture_output=True, timeout=600)
         raw = r.stdout or b""
         try:
