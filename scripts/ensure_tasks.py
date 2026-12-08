@@ -162,6 +162,16 @@ def main() -> int:
         else:
             log("补跑签到未成功，等待看门狗告警")
 
+    # 3.5) 开机顺手收一趟猫：若猫已归来，立即领积分，不用等整点任务
+    if "--no-travel-claim" not in sys.argv:
+        try:
+            import travel_claim
+            r = travel_claim.run(notify=False)
+            if r.get("claimed"):
+                log("开机顺带领取旅行积分 +%s" % r["claimed"])
+        except Exception as exc:  # noqa: BLE001
+            log("顺带领取旅行积分失败（忽略）：%s" % type(exc).__name__)
+
     # 3) 核对任务层执行结果：退出码非 0 直接告警（补签上面已做，这里不再重复补）
     if "--no-health" not in sys.argv:
         try:
