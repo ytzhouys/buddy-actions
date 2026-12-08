@@ -49,7 +49,34 @@ def now_cst() -> datetime:
 
 
 def log(msg: str) -> None:
-    print("[%s] %s" % (now_cst().strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+    line = "[%s] %s" % (now_cst().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    # 本机落盘：任务被终止时 stdout 直接丢失，事后无从定位。只在本机写，云端 runner 不写。
+    if os.name == "nt":
+        try:
+            base = os.path.join(
+                os.environ.get("LOCALAPPDATA", os.path.expanduser("~\\AppData\\Local")),
+                "BuddyCheckin")
+            os.makedirs(base, exist_ok=True)
+            with open(os.path.join(base, "watchdog.log"), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _git_env() -> dict:
+    """禁止 git/GCM 弹出交互窗口。
+
+    计划任务由系统定时触发时用户会话可能已锁定，GCM（credential.helper=manager）
+    取不到凭据会尝试交互，进程挂住不返回。10 分钟 ExecutionTimeLimit 一到，
+    任务被系统终止（LastTaskResult=0x41306），而且一行日志都来不及写——
+    12-08 10:30 的兜底任务就是这么"消失"的。宁可快速失败，也不要挂起。
+    """
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"   # 不在终端问用户名/密码
+    env["GCM_INTERACTIVE"] = "never"   # GCM 不弹 GUI/交互提示
+    env["GCM_GUI_PROMPT"] = "0"
+    return env
 
 
 def gh_token() -> str:
@@ -74,6 +101,7 @@ def gh_token() -> str:
         for p in glob.glob(pattern):
             if os.path.isfile(p) and p not in git_candidates:
                 git_candidates.append(p)
+    log("获取 GitHub 令牌：git credential fill（已禁用交互）")
     try:
         p = None
         for git_exe in git_candidates:
@@ -81,11 +109,15 @@ def gh_token() -> str:
                 p = subprocess.run(
                     [git_exe, "credential", "fill"],
                     input="protocol=https\nhost=github.com\n\n",
-                    capture_output=True, text=True, timeout=20,
+                    capture_output=True, text=True, timeout=15,
+                    env=_git_env(),
                 )
                 if p.stdout.strip():
                     break
             except FileNotFoundError:
+                continue
+            except subprocess.TimeoutExpired:
+                log("git credential 超时（%s），换下一个候选" % git_exe)
                 continue
         if p is None or not p.stdout.strip():
             return ""
@@ -241,12 +273,15 @@ def push_feishu(lines: list, ok: bool, title: str | None = None) -> bool:
     return False
 
 
-def mode_ensure_watchdog(token: str) -> int:
+def mode_ensure_watchdog(token: str | None = None) -> int:
     """本机兜底：确保 watchdog.yml 今天跑过，没跑就补触发。
 
     先做本机任务层的健康检查：06:30 的签到任务如果以非 0 退出码结束（python 根本没启动、
     参数写错之类），local_checkin 内部的告警一句都执行不到，只有任务计划自己的
     LastTaskResult 记得住。这里读它，非 0 就推告警；今天还没签就顺手补签。
+
+    令牌放到最后取：本机部分不依赖 GitHub，先做完；取不到就跳过云端补触发，
+    不让一个可能挂起的凭据交互把整个任务拖到超时被杀。
     """
     if os.name == "nt":
         try:
@@ -262,6 +297,12 @@ def mode_ensure_watchdog(token: str) -> int:
             log("顺带收取旅行积分：+%s" % r.get("claimed", 0))
         except Exception as exc:  # noqa: BLE001
             log("顺带收取失败（忽略）：%s" % type(exc).__name__)
+
+    if not token:
+        token = gh_token()
+    if not token:
+        log("取不到 GitHub 令牌，跳过云端看门狗补触发（本地部分已完成，任务算成功）")
+        return 0
 
     runs = runs_today("watchdog.yml", token)
     if runs:
@@ -365,13 +406,15 @@ def main() -> int:
         log("测试告警推送结果：%s" % ("成功" if ok else "失败"))
         return 0 if ok else 1
 
+    if args.ensure_watchdog:
+        # 不在 main 里先取令牌：本机兜底模式要让本地检查先跑完，令牌取不到也不影响
+        return mode_ensure_watchdog(None)
+
     token = gh_token()
     if not token:
         log("无法取得 GitHub 令牌")
         return 2
 
-    if args.ensure_watchdog:
-        return mode_ensure_watchdog(token)
     return mode_check(token, dry_run=args.dry_run)
 
 
