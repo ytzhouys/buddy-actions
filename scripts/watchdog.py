@@ -242,7 +242,20 @@ def push_feishu(lines: list, ok: bool, title: str | None = None) -> bool:
 
 
 def mode_ensure_watchdog(token: str) -> int:
-    """本机兜底：确保 watchdog.yml 今天跑过，没跑就补触发。"""
+    """本机兜底：确保 watchdog.yml 今天跑过，没跑就补触发。
+
+    先做本机任务层的健康检查：06:30 的签到任务如果以非 0 退出码结束（python 根本没启动、
+    参数写错之类），local_checkin 内部的告警一句都执行不到，只有任务计划自己的
+    LastTaskResult 记得住。这里读它，非 0 就推告警；今天还没签就顺手补签。
+    """
+    if os.name == "nt":
+        try:
+            import task_health
+            res = task_health.check(notify=True, compensate=True)
+            log("任务层检查：%s / %s" % (res.get("status"), res.get("comp_msg") or res.get("detail")))
+        except Exception as exc:  # noqa: BLE001
+            log("任务层检查异常（不影响后续兜底）：%s" % type(exc).__name__)
+
     runs = runs_today("watchdog.yml", token)
     if runs:
         log("云端看门狗今天已有运行记录（%d 次），本机无需补触发" % len(runs))
