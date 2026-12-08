@@ -88,13 +88,13 @@ def _cache_get() -> str:
     if os.name != "nt":
         return ""
     try:
-        import base64
         import local_checkin as lc
         with open(TOKEN_CACHE, "r", encoding="utf-8") as f:
             blob = json.load(f).get("token")
         if not blob:
             return ""
-        return lc.dpapi_unprotect(base64.b64decode(blob)).decode("utf-8")
+        # dpapi_unprotect 接受 base64 字符串，自己会解码
+        return lc.dpapi_unprotect(blob).decode("utf-8")
     except Exception:  # noqa: BLE001
         return ""
 
@@ -103,10 +103,10 @@ def _cache_set(token: str) -> None:
     if os.name != "nt" or not token:
         return
     try:
-        import base64
         import local_checkin as lc
         os.makedirs(os.path.dirname(TOKEN_CACHE), exist_ok=True)
-        enc = base64.b64encode(lc.dpapi_protect(token.encode("utf-8"))).decode("ascii")
+        # dpapi_protect 返回的就是 base64 字符串，别再编码一次
+        enc = lc.dpapi_protect(token.encode("utf-8"))
         with open(TOKEN_CACHE, "w", encoding="utf-8") as f:
             json.dump({"token": enc, "saved_at": int(time.time())}, f)
         try:
