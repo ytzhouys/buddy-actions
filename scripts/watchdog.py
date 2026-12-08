@@ -79,8 +79,59 @@ def _git_env() -> dict:
     return env
 
 
+LOCALAPPDATA = os.environ.get("LOCALAPPDATA", os.path.expanduser("~\\AppData\\Local"))
+TOKEN_CACHE = os.path.join(LOCALAPPDATA, "BuddyCheckin", "gh_token.dpapi")
+
+
+def _cache_get() -> str:
+    """本机 DPAPI 缓存的 GitHub 令牌：GCM 不可用时的兜底（锁屏时段必用）。"""
+    if os.name != "nt":
+        return ""
+    try:
+        import base64
+        import local_checkin as lc
+        with open(TOKEN_CACHE, "r", encoding="utf-8") as f:
+            blob = json.load(f).get("token")
+        if not blob:
+            return ""
+        return lc.dpapi_unprotect(base64.b64decode(blob)).decode("utf-8")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _cache_set(token: str) -> None:
+    if os.name != "nt" or not token:
+        return
+    try:
+        import base64
+        import local_checkin as lc
+        os.makedirs(os.path.dirname(TOKEN_CACHE), exist_ok=True)
+        enc = base64.b64encode(lc.dpapi_protect(token.encode("utf-8"))).decode("ascii")
+        with open(TOKEN_CACHE, "w", encoding="utf-8") as f:
+            json.dump({"token": enc, "saved_at": int(time.time())}, f)
+        try:
+            os.chmod(TOKEN_CACHE, 0o600)
+        except Exception:  # noqa: BLE001
+            pass
+        log("已更新本机 GitHub 令牌缓存")
+    except Exception as exc:  # noqa: BLE001
+        log("写令牌缓存失败（忽略）：%s" % type(exc).__name__)
+
+
+def _cache_drop() -> None:
+    try:
+        if os.name == "nt" and os.path.isfile(TOKEN_CACHE):
+            os.remove(TOKEN_CACHE)
+            log("GitHub 令牌已失效，已清除本机缓存")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def gh_token() -> str:
-    """云端用 GITHUB_TOKEN；本机从 git credential 现取，不落盘。"""
+    """云端用 GITHUB_TOKEN；本机从 git credential 现取，不落盘。
+
+    取不到时用本机 DPAPI 缓存兜底（锁屏时段 GCM 拿不到凭据是常态）。
+    """
     t = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
     if t:
         return t
@@ -102,6 +153,7 @@ def gh_token() -> str:
             if os.path.isfile(p) and p not in git_candidates:
                 git_candidates.append(p)
     log("获取 GitHub 令牌：git credential fill（已禁用交互）")
+    token = ""
     try:
         p = None
         for git_exe in git_candidates:
@@ -119,21 +171,34 @@ def gh_token() -> str:
             except subprocess.TimeoutExpired:
                 log("git credential 超时（%s），换下一个候选" % git_exe)
                 continue
-        if p is None or not p.stdout.strip():
-            return ""
-
-        for line in p.stdout.splitlines():
-            if line.startswith("password="):
-                return line.split("=", 1)[1].strip()
+        if p is not None and p.stdout.strip():
+            for line in p.stdout.splitlines():
+                if line.startswith("password="):
+                    token = line.split("=", 1)[1].strip()
+                    break
     except Exception as exc:  # noqa: BLE001
         log("从 git credential 取令牌失败：%s" % type(exc).__name__)
+
+    if token:
+        _cache_set(token)
+        return token
+
+    cached = _cache_get()
+    if cached:
+        log("git credential 不可用，改用本机缓存的令牌")
+        return cached
     return ""
 
 
 def api_get(path: str, token: str) -> dict | list:
     req = urllib.request.Request(API + path, headers={**UA, "Authorization": "Bearer " + token})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            _cache_drop()
+        raise
 
 
 def api_post(path: str, token: str, payload: dict) -> int:
@@ -152,19 +217,24 @@ def today_utc_start() -> str:
     return start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def runs_today(workflow_file: str, token: str) -> list:
+def runs_today(workflow_file: str, token: str) -> tuple[list, str]:
+    """返回 (今天的 run 列表, 错误说明)。查询失败与「没有记录」必须区分开。"""
     try:
         data = api_get("/actions/workflows/%s/runs?per_page=30" % workflow_file, token)
         cutoff = today_utc_start()
-        return [r for r in data.get("workflow_runs", []) if r.get("created_at", "") >= cutoff]
+        return [r for r in data.get("workflow_runs", [])
+                if r.get("created_at", "") >= cutoff], ""
+    except urllib.error.HTTPError as exc:
+        return [], "HTTP %s" % exc.code
     except Exception as exc:  # noqa: BLE001
-        log("查询 %s run 失败：%s %s" % (workflow_file, type(exc).__name__, str(exc)[:120]))
-        return []
+        return [], "%s: %s" % (type(exc).__name__, str(exc)[:100])
 
 
 def task_status(workflow_file: str, token: str) -> tuple[str, str]:
     """返回 (状态, 说明)。状态：success / failed / running / missing / error。"""
-    runs = runs_today(workflow_file, token)
+    runs, err = runs_today(workflow_file, token)
+    if err:
+        return "error", "查询失败（%s）" % err
     if not runs:
         return "missing", "今天没有运行记录"
     # 优先看成功的（含手动补跑）；其次看有没有还在跑的；否则算失败
@@ -273,23 +343,69 @@ def push_feishu(lines: list, ok: bool, title: str | None = None) -> bool:
     return False
 
 
+def _decode(raw: bytes) -> str:
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gbk", "replace")
+
+
+def restore_tasks() -> bool:
+    """幂等重建本机三个任务：防任务被删、防参数被改（12-07 的反引号事故就是这么来的）。
+
+    restore_tasks.ps1 内部只在「配置与预期不符」时才重建，正常情况下是秒退的空操作。
+    """
+    ps1 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "restore_tasks.ps1")
+    if not os.path.isfile(ps1):
+        log("找不到 restore_tasks.ps1，跳过任务重建")
+        return False
+    ps = os.path.join(os.environ.get("WINDIR", r"C:\Windows"),
+                      "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=180)
+        for line in _decode(r.stdout).strip().splitlines()[-8:]:
+            log("  " + line.strip())
+        if r.returncode != 0:
+            log("任务重建返回非零(%s)：%s" % (r.returncode, _decode(r.stderr)[:200]))
+            return False
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log("任务重建失败：%s: %s" % (type(exc).__name__, str(exc)[:150]))
+        return False
+
+
 def mode_ensure_watchdog(token: str | None = None) -> int:
-    """本机兜底：确保 watchdog.yml 今天跑过，没跑就补触发。
+    """本机兜底（每天 10:30 由计划任务调用）：四件事，顺序不能乱。
 
-    先做本机任务层的健康检查：06:30 的签到任务如果以非 0 退出码结束（python 根本没启动、
-    参数写错之类），local_checkin 内部的告警一句都执行不到，只有任务计划自己的
-    LastTaskResult 记得住。这里读它，非 0 就推告警；今天还没签就顺手补签。
+    1) 看三个任务各自的执行结果，退出码非 0 就告警；今天还没签到就顺手补签；
+    2) 幂等重建任务（配置被改/任务被删时自愈）；
+    3) 收取猫猫归来的旅行积分（对应成长计划「领取礼物」）；
+    4) 最后才取 GitHub 令牌去补触发云端看门狗——令牌依赖 git credential，
+       锁屏时段可能拿不到，所以放在最后，取不到也不影响前面三件本地的事。
 
-    令牌放到最后取：本机部分不依赖 GitHub，先做完；取不到就跳过云端补触发，
-    不让一个可能挂起的凭据交互把整个任务拖到超时被杀。
+    令牌获取放到最后是有教训的：12-08 10:30 那次任务卡在 git 凭据交互上，
+    10 分钟 ExecutionTimeLimit 到点被系统终止（0x41306），而且一行日志都没写出来。
     """
     if os.name == "nt":
         try:
             import task_health
             res = task_health.check(notify=True, compensate=True)
-            log("任务层检查：%s / %s" % (res.get("status"), res.get("comp_msg") or res.get("detail")))
+            log("任务层检查：%s / %s" % (res.get("status"),
+                                      res.get("comp_msg") or res.get("detail")))
+            for p in res.get("problems") or []:
+                log("  异常：%s" % p)
         except Exception as exc:  # noqa: BLE001
             log("任务层检查异常（不影响后续兜底）：%s" % type(exc).__name__)
+
+        # 任务自愈：配置被改或任务被删时自动重建
+        if restore_tasks():
+            log("任务自愈检查完成（配置正常则未改动）")
+        else:
+            log("任务自愈检查未完成")
+
         # 顺手收一趟猫：10:30 时猫可能已归来，不必等整点任务
         try:
             import travel_claim
@@ -304,7 +420,10 @@ def mode_ensure_watchdog(token: str | None = None) -> int:
         log("取不到 GitHub 令牌，跳过云端看门狗补触发（本地部分已完成，任务算成功）")
         return 0
 
-    runs = runs_today("watchdog.yml", token)
+    runs, err = runs_today("watchdog.yml", token)
+    if err:
+        log("查询云端看门狗运行记录失败（%s），不重复触发" % err)
+        return 0
     if runs:
         log("云端看门狗今天已有运行记录（%d 次），本机无需补触发" % len(runs))
         return 0
