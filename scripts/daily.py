@@ -329,7 +329,8 @@ def feishu_sign(secret: str, timestamp: int) -> str:
     return base64.b64encode(hmac_code).decode("utf-8")
 
 
-def push_feishu(checkin: dict, cat: dict, ok: bool, growth: dict | None = None) -> tuple[bool, str]:
+def push_feishu(checkin: dict, cat: dict, ok: bool, growth: dict | None = None,
+                note: str = "") -> tuple[bool, str]:
     webhook = os.environ.get("FEISHU_WEBHOOK", "").strip()
     if not webhook:
         return False, "未配置 FEISHU_WEBHOOK，跳过推送"
@@ -345,6 +346,8 @@ def push_feishu(checkin: dict, cat: dict, ok: bool, growth: dict | None = None) 
     if d:
         ck_lines.append("**连签**：%s 天　**本期累计**：%s 分" % (
             d.get("streak_days"), d.get("total_credits")))
+    if note:
+        ck_lines.append("**⚠️ 备注**：%s" % note)
 
     cat_icon = "🐱" if cat.get("ok") else "⚠️"
     cat_lines = ["**状态**：%s %s" % (cat_icon, cat.get("state_text") or cat.get("state") or "未知")]
@@ -411,7 +414,7 @@ def push_feishu(checkin: dict, cat: dict, ok: bool, growth: dict | None = None) 
         "card": {
             "config": {"wide_screen_mode": True},
             "header": {"title": {"tag": "plain_text", "content": title},
-                       "template": "red" if not ok else ("orange" if pending else "green")},
+                       "template": "red" if not ok else ("orange" if (pending or note) else "green")},
             "elements": elements,
         },
     }
@@ -487,7 +490,8 @@ def push_failure_alert(title: str, reason: str) -> None:
 
 
 # ---------------------------------------------------------------- 微信/钉钉通用正文
-def build_common_md(checkin: dict, cat: dict, ok: bool, growth: dict | None = None) -> tuple[str, str]:
+def build_common_md(checkin: dict, cat: dict, ok: bool, growth: dict | None = None,
+                    note: str = "") -> tuple[str, str]:
     """构造微信/钉钉通用 markdown（内容与飞书卡片一致）。"""
     title = "Buddy 加油站日报 · %s" % now_cst()
     ck_icon = "✅" if checkin.get("success") else "❌"
@@ -500,6 +504,8 @@ def build_common_md(checkin: dict, cat: dict, ok: bool, growth: dict | None = No
     if d:
         ck_lines.append("- 连签：%s 天；本期累计：%s 分" % (
             d.get("streak_days"), d.get("total_credits")))
+    if note:
+        ck_lines.append("- ⚠️ 备注：%s" % note)
 
     cat_icon = "🐱" if cat.get("ok") else "⚠️"
     cat_lines = ["- 状态：%s %s" % (cat_icon, cat.get("state_text") or cat.get("state") or "未知")]
