@@ -293,6 +293,15 @@ def notify_physical_win(wins: list[dict]) -> None:
 def main() -> int:
     load_env_file()
     args = set(sys.argv[1:])
+    # --note "..."：补签时标注「定时任务未成功」，让日报能看出不是正常定时跑的
+    note = ""
+    for i, a in enumerate(sys.argv[1:], 1):
+        if a == "--note" and i + 1 < len(sys.argv):
+            note = sys.argv[i + 1]
+        elif a.startswith("--note="):
+            note = a.split("=", 1)[1]
+    if note:
+        log("备注：%s" % note)
 
     try:
         at, source = get_token_with_source()
@@ -373,9 +382,9 @@ def main() -> int:
     if "--no-push" not in args:
         if growth and growth.get("physical_wins"):
             notify_physical_win(growth["physical_wins"])
-        title, common_md = daily.build_common_md(checkin, cat, ok, growth=growth)
+        title, common_md = daily.build_common_md(checkin, cat, ok, growth=growth, note=note)
         if has_push_channel():
-            pushed, msg = daily.push_feishu(checkin, cat, ok, growth=growth)
+            pushed, msg = daily.push_feishu(checkin, cat, ok, growth=growth, note=note)
             log(msg)
             try:
                 for name, res in notify.push_all(title, common_md).items():
