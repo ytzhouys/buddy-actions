@@ -88,6 +88,11 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 > 注：`schtasks.exe` 在本机被安全策略拦截，任务查询/重建一律用 PowerShell 的
 > `Get-ScheduledTask` / `Register-ScheduledTask`，或跑 `scripts/restore_tasks.ps1`。
 > ps1 必须是 **UTF-8 BOM** 编码（PowerShell 5.1 会按 GBK 读无 BOM 的 UTF-8，中文会乱码）。
+>
+> **另一坑（2026-12-08）**：拼任务参数时在单引号里多写了反引号（`'`"{0}`"'`），
+> 单引号内反引号不是转义符，会原样写进参数，python 收到 `` `"C:\...py`" `` 找不到脚本，
+> 任务 `LastTaskResult=2`、日志无记录。正确写法是 `'"{0}"'`。
+> 排查直接看 `(Get-ScheduledTask -TaskPath '\BuddyAuto\' -TaskName 'BuddyDailyCheckin').Actions[0].Arguments`。
 
 ## 二、真实接口（以本机 app.asar 代码 + 实测请求返回为准）
 
