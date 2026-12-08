@@ -78,6 +78,8 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 - **任务移到专用子文件夹 `\BuddyAuto\`**（原来在根路径 `\`，易被系统/优化软件清理）。
   三个任务：`\BuddyAuto\BuddyDailyCheckin`（06:30）、`\BuddyAuto\BuddyWatchdogLocalFallback`（10:30）、
   `\BuddyAuto\BuddyTravelClaim`（07:00–23:00 每小时，17 个触发点，收取归来的猫）。
+  三个任务都用 **pythonw.exe**（GUI 版解释器，不分配控制台，运行时不会弹黑框到桌面）；
+  输出不依赖 stdout，各脚本都写自己的文件日志（`local.log` / `watchdog.log` / `travel_claim.log`）。
 - **开机自启双入口**：启动文件夹 `BuddyAutoGuard.vbs` + HKCU Run 键 `BuddyAutoGuard`，
   都指向 `scripts/buddy_guard.vbs`（经 .vbs→WScript 关联静默执行，无黑窗）。
   任一入口被清理，另一个仍生效。
@@ -172,6 +174,30 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 
 **仍待办**：开启 `Microsoft-Windows-TaskScheduler/Operational` 日志（需管理员），
 才能在下一次异常时拿到「任务已终止/超时」的原始事件。当前未擅自改这项系统设置。
+
+### 每日可靠性设计（2026-12-08 复盘后重排）
+
+连续两天出问题（12-07 参数反引号导致 exit 2；12-08 兜底任务被 GCM 交互挂起后超时被杀），
+暴露的是同一个结构性问题：**所有动作都发生在无人值守时段，任何"启动失败/挂起/被删"都是静默的**。
+据此把防线重排成四层，每层独立兜底：
+
+| 层 | 职责 | 实现 | 覆盖的失效 |
+|---|---|---|---|
+| L1 执行 | 每个任务都**留下文件痕迹**，不依赖 stdout | pythonw.exe + `local.log` / `watchdog.log` / `travel_claim.log` / `guard.log` / `task_health.log` | 黑框弹窗、stdout 丢失、终端被关 |
+| L2 自愈 | 每天至少两次幂等重建任务 + 补签 + 收取 | 开机守护 `ensure_tasks.py`；10:30 兜底 `watchdog.py --ensure-watchdog` 内也调 `restore_tasks()` | 任务被删、参数被改、漏签、猫已归来没人领 |
+| L3 观测 | 独立进程读**任务计划自己的退出码**并告警 | `task_health.py` 现在盯**三个**任务；`failed` 一律告警，`not_run` 只对每日签到且今天确实没签到时才算异常 | python 没启动（exit 2）、任务被终止（0x41306）、超时被杀 |
+| L4 云端 | 与本机无关的独立巡检 | `watchdog.yml` 10:00 查 `local_relay` 心跳缺失；`local_relay.yml` 代推飞书 | 本机整机关机、任务全部失效 |
+
+配套的三条硬规矩：
+1. **令牌最后取**：本机动作（健康检查、补签、收取）都不依赖 GitHub 令牌，取令牌放最后，
+   取不到就跳过云端动作并正常退出——不让凭据交互把整个任务拖到超时被杀。
+2. **凭据不依赖交互**：`git credential fill` 加 `GIT_TERMINAL_PROMPT=0` /
+   `GCM_INTERACTIVE=never`，单次超时 15 秒；本机另有 DPAPI 加密的令牌缓存兜底。
+3. **判失败只看真实退出码**：`not_run` 有两种成因（真没跑 / 刚重建被清零），
+   只有"今天确实没签到 + 已过 08:00"才当异常，避免每天误报。
+
+另外已开启 `Microsoft-Windows-TaskScheduler/Operational` 日志（10MB 环形覆盖），
+下次再出现"任务被终止/超时"，能直接拿到原始事件，不必再靠推断。
 
 ## 二、真实接口（以本机 app.asar 代码 + 实测请求返回为准）
 
