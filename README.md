@@ -97,6 +97,12 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 > 单引号内反引号不是转义符，会原样写进参数，python 收到 `` `"C:\...py`" `` 找不到脚本，
 > 任务 `LastTaskResult=2`、日志无记录。正确写法是 `'"{0}"'`。
 > 排查直接看 `(Get-ScheduledTask -TaskPath '\BuddyAuto\' -TaskName 'BuddyDailyCheckin').Actions[0].Arguments`。
+>
+> **注意「看起来没触发」的假象**：任务计划重注册（Unregister + Register，例如开机守护重建）
+> 会把 `LastRunTime` 重置为 1999-11-30、`LastTaskResult` 重置为 `267011`（从未运行）。
+> 12-08 06:30 的签到其实**触发了**（当时 `LastRunTime=06:30:30`、`Result=2`），
+> 只是参数里的反引号让 python 找不到脚本、脚本没启动，所以 `local.log` 无记录、日报没发；
+> 09:13 重建后这些痕迹被清零，才显得像"从未运行"。判断有没有触发，要结合 `local.log`+`guard.log`。
 
 ### 任务退出码告警（2026-12-08 加）
 
@@ -134,6 +140,38 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 才 POST claim，幂等、无动作静默、不派猫、不改展示 Buddy。开机守护和 10:30 兜底也会顺带跑一次。
 领取结果写 `travel_rewards.json`，日报猫猫章节显示「今日定时收取：+N 分」。
 验证命令：`python scripts/travel_claim.py --check`（只查不领）。
+
+### 10:30 兜底任务被终止（0x41306）排查记录（2026-12-08）
+
+**现象**：`\BuddyAuto\BuddyWatchdogLocalFallback` 的 `LastRunTime=10:30:30`，
+`LastTaskResult=0x41306`（SCHED_S_TASK_TERMINATED，任务被终止），但 `task_health.log`
+里没有任何 10:30 的记录——脚本连第一行日志都没写出来。
+
+**已核实的事实**（不是推测）：
+- 系统 12-07 07:55 开机后未重启；09:00–12:00 无 Kernel-Power 42/107，未进入睡眠。
+- 台式机（PCSystemType=1，无电池），排除电池策略 `StopIfGoingOnBatteries`。
+- 同一任务手动 `Start-ScheduledTask`：**53 秒正常结束，退出码 0**；改完再测仍是 0。
+- 同一时段、同一运行环境的 `BuddyTravelClaim`（不碰 git）12/13/14/15 点全部准点成功。
+- `git config credential.helper = manager`（Git Credential Manager）。
+- `Microsoft-Windows-TaskScheduler/Operational` 日志**处于关闭状态**，所以没有任务历史可查。
+
+**根因判断**（推断，任务历史日志缺失，无法直接取证）：`watchdog.py` 的 `main()` 在
+`mode_ensure_watchdog()` **之前**就调用 `gh_token()`，而 `gh_token()` 走
+`git credential fill`。系统定时触发时用户会话可能已锁定，GCM 取不到凭据会尝试交互，
+进程挂住不返回；10 分钟 `ExecutionTimeLimit` 一到被系统终止 → `0x41306`，
+且挂起发生在写任何日志之前（所以日志全空）。不碰 git 的 TravelClaim 每小时都成功，
+反证了「任务环境本身没问题，问题在凭据交互」。
+
+**修复**（只改脚本，未动任务设置）：
+1. `gh_token()` 的 git 调用加 `GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`、
+   `GCM_GUI_PROMPT=0`，并把单次超时降到 15 秒；超时就换下一个 git 候选，不再无限等。
+2. `main()` 不再提前取令牌：`--ensure-watchdog` 先跑本地健康检查 + 收取旅行积分，
+   最后才取令牌；取不到就记日志并返回 0，任务算成功，不会被拖到超时被杀。
+3. `log()` 本机同时落盘 `%LOCALAPPDATA%\BuddyCheckin\watchdog.log`，下次被终止也能看到
+   最后执行到哪一步（云端 runner 不受影响）。
+
+**仍待办**：开启 `Microsoft-Windows-TaskScheduler/Operational` 日志（需管理员），
+才能在下一次异常时拿到「任务已终止/超时」的原始事件。当前未擅自改这项系统设置。
 
 ## 二、真实接口（以本机 app.asar 代码 + 实测请求返回为准）
 
