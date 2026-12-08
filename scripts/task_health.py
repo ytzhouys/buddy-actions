@@ -53,6 +53,15 @@ HEALTH_LOG = os.path.join(BASE_DIR, "task_health.log")
 TASK_NAME = "BuddyDailyCheckin"
 TASK_PATH = "\\BuddyAuto\\"
 
+# 要盯住的三个本机任务：名字、中文名、是否按「今天没跑」判定异常
+# DailyCheckin 是核心，not_run 要当真；另两个主要看退出码（failed 即异常），
+# 否则「重建后从未运行」这种假象会天天误报。
+TASKS = [
+    ("BuddyDailyCheckin", "每日签到", True),
+    ("BuddyWatchdogLocalFallback", "10:30 兜底", False),
+    ("BuddyTravelClaim", "每小时收取", False),
+]
+
 NEVER_RUN = 267011
 RUNNING_CODES = (267009, 267010)
 
@@ -96,11 +105,11 @@ def _decode(raw: bytes) -> str:
         return raw.decode("gbk", "replace")
 
 
-def task_info() -> dict | None:
+def task_info(name: str = TASK_NAME) -> dict | None:
     """读任务计划自己的执行结果；读不到返回 None（不抛异常）。"""
     script = (
         "$ErrorActionPreference='Stop';"
-        "$i=Get-ScheduledTaskInfo -TaskName '" + TASK_NAME + "' -TaskPath '" + TASK_PATH + "';"
+        "$i=Get-ScheduledTaskInfo -TaskName '" + name + "' -TaskPath '" + TASK_PATH + "';"
         "Write-Output (('{0}|{1}|{2}|{3}') -f "
         "$i.LastRunTime.ToString('yyyy-MM-dd HH:mm:ss'),"
         "$i.LastTaskResult,"
@@ -208,76 +217,99 @@ def _compensate() -> tuple[bool, str]:
 
 def check(notify: bool = True, compensate: bool = True, dry_run: bool = False,
           info: dict | None = None) -> dict:
-    """检查并（异常时）告警/补签。返回结果字典，供调用方记日志。
+    """检查三个本机任务的执行结果；异常时告警，签到没跑起来时顺手补签。
 
     info 可由调用方传入「重建任务之前」的快照：重建会把 LastTaskResult 清零，
     只有先读到原值，才拿得到当天真实的退出码。
+
+    判定原则（避免误报是第一位）：
+      * failed（今天跑过且退出码非 0）= 真异常，一律告警，不管签到是否已补上；
+      * not_run（从未运行/今天没跑）只有「每日签到」才当真，且要求今天确实没签到、
+        且已过 08:00；任务刚被重建时 LastTaskResult 会被清零，那种假象不告警；
+      * running / unknown 不作为异常。
     """
     now = datetime.now()
-    if info is None:
-        info = task_info()
-    ev = evaluate(info, now)
-    log("任务状态：%s（%s）" % (ev["status"], ev["detail"]))
-
-    if ev["status"] in ("ok", "running"):
-        return {**ev, "alerted": False}
+    infos = {}
+    for name, _cn, _w in TASKS:
+        infos[name] = task_info(name)
+    if info is not None:
+        infos[TASK_NAME] = info  # 调用方给的「重建前」快照优先
 
     signed = signed_today()
+    main_ev = evaluate(infos.get(TASK_NAME), now)
+    problems: list[str] = []
+    task_lines: list[str] = []
 
-    # 任务被重建过（Unregister + Register 会把 LastTaskResult 重置为 267011「从未运行」）。
-    # 这种情况下「今天没跑」是假象：只要今天签到已经有记录，就不该告警。
-    # 只有退出码非 0（failed）才是真异常，即便已补签也要说出来。
-    if ev["status"] in ("not_run", "unknown"):
-        if signed:
-            log("任务层看不到今天的成功记录，但今日签到已完成（多为任务刚重建），不告警")
-            return {**ev, "alerted": False, "compensated": True,
-                    "comp_msg": "今日签到已完成（任务可能刚重建过）"}
-        if now.hour < EARLIEST_ALERT_HOUR:
-            log("现在 %02d:%02d，早于 %d:00，还不能断定今天漏跑，先不告警"
-                % (now.hour, now.minute, EARLIEST_ALERT_HOUR))
-            return {**ev, "alerted": False, "compensated": False,
-                    "comp_msg": "尚未到判定时间"}
+    for name, cn, watch_not_run in TASKS:
+        ev = evaluate(infos.get(name), now)
+        log("%s：%s（%s）" % (cn, ev["status"], ev["detail"]))
+        task_lines.append("- %s：%s" % (cn, ev["detail"]))
+        if ev["status"] == "failed":
+            problems.append("%s %s" % (cn, ev["detail"]))
+        elif ev["status"] == "not_run" and watch_not_run and not signed \
+                and now.hour >= EARLIEST_ALERT_HOUR:
+            problems.append("%s 今天没有运行记录" % cn)
+        elif ev["status"] == "unknown":
+            task_lines.append("  （读不到该任务的执行结果）")
 
+    # 每日签到今天没成功（脚本没跑起来）→ 补跑一次
     comp_msg = ""
-    if signed:
-        comp_msg = "今日签到已有记录（应已由开机守护补签）"
-    elif dry_run or not compensate:
-        comp_msg = "今日尚无签到记录，未自动补签"
+    if main_ev["status"] in ("failed", "not_run"):
+        if signed:
+            comp_msg = "今日签到已有记录（应已由开机守护补签）"
+        elif now.hour < EARLIEST_ALERT_HOUR:
+            comp_msg = "尚未到判定时间"
+        elif dry_run or not compensate:
+            comp_msg = "今日尚无签到记录，未自动补签"
+        else:
+            ok, msg = _compensate()
+            comp_msg = msg
+            signed = signed_today() if ok else False
+            log("补签：%s" % msg)
     else:
-        ok, msg = _compensate()
-        comp_msg = msg
-        signed = signed_today() if ok else False
-        log("补签：%s" % msg)
+        comp_msg = "今日签到正常"
 
-    result = {**ev, "alerted": False, "compensated": signed, "comp_msg": comp_msg}
+    result = {**main_ev, "alerted": False, "compensated": signed,
+              "comp_msg": comp_msg, "problems": problems, "task_lines": task_lines}
+    if not problems:
+        result["ok"] = True
+        if dry_run or not notify:
+            return result
+        return result
+
+    result["ok"] = False
     if dry_run or not notify:
         return result
 
-    # 同一天同一种异常只推一次
+    # 同一天同一组异常只推一次
     today = now.strftime("%Y-%m-%d")
-    sig = "%s|%s|%s" % (ev["status"], ev["code"], "signed" if signed else "unsigned")
+    sig = "%s|%s" % (";".join(sorted(problems)), "signed" if signed else "unsigned")
     state = _load_state()
     if state.get(today) == sig:
         log("今日已就同一状态告警过，跳过重复推送")
         return result
 
     lines = [
-        "### ⚠️ 本机签到任务异常",
-        "**任务**：`%s%s`" % (TASK_PATH, TASK_NAME),
-        "**判定**：%s" % ev["detail"],
-        "**上次运行**：%s" % (info.get("last_run") if info else "未知"),
+        "### ⚠️ 本机计划任务异常",
+        "**时间**：%s" % now.strftime("%Y-%m-%d %H:%M"),
+        "**任务目录**：`%s`" % TASK_PATH,
+        "",
+        "**各任务执行结果**：",
+    ] + task_lines + [
+        "",
         "**今日签到**：%s" % comp_msg,
     ]
     if not signed:
         lines.append("**注意**：今天还没有签到记录，请打开 WorkBuddy 客户端后手动运行 "
                      "`python scripts/ensure_tasks.py`，或直接跑 `python scripts/local_checkin.py`。")
     lines.append("")
-    lines.append("日志：`%LOCALAPPDATA%\\BuddyCheckin\\task_health.log`、`guard.log`、`local.log`")
-    if ev["status"] == "failed" and ev["code"] == 2:
+    lines.append("日志：`%LOCALAPPDATA%\\BuddyCheckin\\` 下的 "
+                 "`task_health.log`、`watchdog.log`、`travel_claim.log`、`guard.log`、`local.log`")
+    if any("退出码 2" in p for p in problems):
         lines.append("退出码 2 通常意味着任务参数里混进了多余字符，跑一次 `scripts/ensure_tasks.py` 可自动重建。")
 
     body = "\n".join(lines)
-    title = "⚠️ 本机签到任务异常（%s）" % ("已补签" if signed else "未签到")
+    title = "⚠️ 本机计划任务异常（%s）" % ("已补签" if signed else "未签到")
     try:
         import local_checkin as lc
         lc.notify_failure(title, body)
@@ -298,7 +330,7 @@ def main() -> int:
     res = check(notify="--no-notify" not in args,
                 compensate="--no-compensate" not in args)
     # 退出码供任务计划记录：异常且没补上 → 非 0，便于任务历史里也能看出
-    if res["status"] in ("ok", "running"):
+    if not res.get("problems"):
         return 0
     return 0 if res.get("compensated") else 1
 
