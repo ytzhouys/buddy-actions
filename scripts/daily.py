@@ -63,6 +63,24 @@ def now_cst() -> str:
     return datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def travel_auto_claimed() -> int:
+    """本机「归来定时收取」任务今天已领的旅行积分合计。
+
+    数据由本机 scripts/travel_claim.py 写；云端 runner 没有这个文件，返回 0。
+    这样日报里能看见「领取礼物」已被自动处理，而不是只有页面按钮消失。
+    """
+    try:
+        path = os.path.join(
+            os.environ.get("LOCALAPPDATA", os.path.expanduser("~\\AppData\\Local")),
+            "BuddyCheckin", "travel_rewards.json")
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        today = datetime.now(CST).strftime("%Y-%m-%d")
+        return int((data.get(today) or {}).get("total") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def mask(value: str) -> str:
     if not value:
         return "<empty>"
@@ -359,6 +377,9 @@ def push_feishu(checkin: dict, cat: dict, ok: bool, growth: dict | None = None,
         cat_lines.append("**预计剩余**：%s" % cat["remaining"])
     for action in cat.get("actions") or []:
         cat_lines.append("- %s" % action)
+    auto_claimed = travel_auto_claimed()
+    if auto_claimed:
+        cat_lines.append("**今日定时收取**：+%s 分（归来后自动领，无需手点「领取礼物」）" % auto_claimed)
 
     elements = [
         {"tag": "markdown", "content": "### ① 签到结果\n" + "\n".join(ck_lines)},
@@ -517,6 +538,9 @@ def build_common_md(checkin: dict, cat: dict, ok: bool, growth: dict | None = No
         cat_lines.append("- 预计剩余：%s" % cat["remaining"])
     for action in cat.get("actions") or []:
         cat_lines.append("- %s" % action)
+    auto_claimed = travel_auto_claimed()
+    if auto_claimed:
+        cat_lines.append("- 今日定时收取：+%s 分（归来后自动领，无需手点「领取礼物」）" % auto_claimed)
 
     sections = [("① 签到结果", ck_lines), ("② 猫猫状态", cat_lines)]
     # 实物奖待填收货地址：置顶，直到奖品状态变为 claimed
