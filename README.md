@@ -32,6 +32,8 @@ Windows 任务计划 \BuddyAuto\BuddyDailyCheckin（每天 06:30，StartWhenAvai
    │       └─ 客户端没开 / 文件被占用 → 用 DPAPI 加密的本机缓存兜底
    ├─ 2. 签到：POST checkin-activity-status 查状态 → 未签则 POST daily-checkin
    ├─ 3. 派猫：GET travel/status → arrived 先 claim 领积分 → idle 且今日未派则 depart
+   │       └─ 猫 1~4 小时后回来，签到脚本当天不再跑 → 由 \BuddyAuto\BuddyTravelClaim
+   │          （07:00–23:00 每小时）补领，这才是页面「领取礼物」按钮消失的原因
    ├─ 4. 成长计划（growth_center.py，失败隔离）：连登 7/14/28 天档领奖 →
    │      任务领奖 → 能量够则开盲盒（每天最多1次）→ 有次数则抽奖
    │      全幂等：可领才领、够能量才开，不重复消耗；不换 Buddy 展示、不代填收货地址
@@ -74,13 +76,15 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 飞书无消息。加固方案：
 
 - **任务移到专用子文件夹 `\BuddyAuto\`**（原来在根路径 `\`，易被系统/优化软件清理）。
-  两个任务：`\BuddyAuto\BuddyDailyCheckin`（06:30）、`\BuddyAuto\BuddyWatchdogLocalFallback`（10:30）。
+  三个任务：`\BuddyAuto\BuddyDailyCheckin`（06:30）、`\BuddyAuto\BuddyWatchdogLocalFallback`（10:30）、
+  `\BuddyAuto\BuddyTravelClaim`（07:00–23:00 每小时，17 个触发点，收取归来的猫）。
 - **开机自启双入口**：启动文件夹 `BuddyAutoGuard.vbs` + HKCU Run 键 `BuddyAutoGuard`，
   都指向 `scripts/buddy_guard.vbs`（经 .vbs→WScript 关联静默执行，无黑窗）。
   任一入口被清理，另一个仍生效。
-- **守护逻辑**（`scripts/ensure_tasks.py`）：开机调用 `restore_tasks.ps1` 幂等重建两个任务
+- **守护逻辑**（`scripts/ensure_tasks.py`）：开机调用 `restore_tasks.ps1` 幂等重建三个任务
   （已存在且配置正确则跳过；根路径旧任务会被清掉）；再读当天 `local.log` 判断是否已签，
   已过 07:00 且当天无签到记录才补跑 `local_checkin.py`（幂等，不会重复推卡）。
+  收尾还会顺带跑一次 `travel_claim.py`，开机时猫已归来就立刻领，不用等整点。
 - **Python 路径用通配探测**：VBS 和 ps1 都从 `~/.workbuddy/binaries/python/versions/*/` 找
   最新 pythonw/python，客户端升级换版本号后不会失效。
 - 守护日志：`%LOCALAPPDATA%\BuddyCheckin\guard.log`。
@@ -112,6 +116,24 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
   **今天确实没有签到记录**且已过 08:00 时才告警；同日同状态只推一次（状态存 `task_health.json`）。
 - 日志：`%LOCALAPPDATA%\BuddyCheckin\task_health.log`；手动跑 `python scripts/task_health.py --check`
   只看状态不推送。
+
+### 「领取礼物」= 猫猫归来积分，不是连登领奖（2026-12-08 纠错）
+
+12-07 把成长计划里那个黑色「领取礼物」按钮误判成连登档位奖励，于是去做了 7d 档领取 /
+开盲盒 / 抽奖，按钮第二天照旧亮着。从 H5 代码核对后确认：按钮文案由旅行状态决定——
+`traveling` 显示「旅行倒计时」、`arrived` 显示「领取礼物」、`idle` 显示「派猫猫旅行」
+（`GrowthCenterPage` 里 `t(i==="arrived" ? "travel.entry.claimGift" : ...)`），
+对应接口是 `POST /activity/growth/buddy/travel/claim`。
+
+**为什么按钮会亮一整天**：`daily.do_travel()` 只在早上签到时跑一次（先领上次归来的积分，
+再派新一趟）。猫出门 1～4 小时，回来通常是上午 10 点以后，当天脚本不会再运行，
+于是「领取礼物」一直挂到次日签到或用户手点。
+
+**根治**：新增 `scripts/travel_claim.py` + `\BuddyAuto\BuddyTravelClaim`
+（每天 07:00–23:00 每小时，17 个触发点）。只读 `travel/status`，`state == "arrived"`
+才 POST claim，幂等、无动作静默、不派猫、不改展示 Buddy。开机守护和 10:30 兜底也会顺带跑一次。
+领取结果写 `travel_rewards.json`，日报猫猫章节显示「今日定时收取：+N 分」。
+验证命令：`python scripts/travel_claim.py --check`（只查不领）。
 
 ## 二、真实接口（以本机 app.asar 代码 + 实测请求返回为准）
 
