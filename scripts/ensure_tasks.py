@@ -136,6 +136,17 @@ def run_checkin() -> bool:
 def main() -> int:
     log("=== 开机守护启动 ===")
 
+    # 0) 先读重建前的任务快照：重建会把 LastTaskResult 清零，退出码证据只在重建前存在
+    pre_info = None
+    try:
+        import task_health
+        pre_info = task_health.task_info()
+        if pre_info and not (pre_info.get("last_run") or "").startswith(
+                datetime.now().strftime("%Y-%m-%d")):
+            pre_info = None  # 不是今天的记录，说明今天还没跑过，没有退出码可看
+    except Exception as exc:  # noqa: BLE001
+        log("读取任务快照失败（忽略）：%s" % type(exc).__name__)
+
     # 1) 幂等重建任务（这是防『任务消失导致漏签』的核心）
     ok = restore_tasks()
 
@@ -150,6 +161,16 @@ def main() -> int:
             log("补跑签到完成")
         else:
             log("补跑签到未成功，等待看门狗告警")
+
+    # 3) 核对任务层执行结果：退出码非 0 直接告警（补签上面已做，这里不再重复补）
+    if "--no-health" not in sys.argv:
+        try:
+            import task_health
+            res = task_health.check(notify=True, compensate=False, info=pre_info)
+            log("任务层检查：%s / %s" % (res.get("status"),
+                                     res.get("comp_msg") or res.get("detail")))
+        except Exception as exc:  # noqa: BLE001
+            log("任务层检查异常（不影响补签）：%s" % type(exc).__name__)
 
     log("=== 开机守护结束（任务重建 %s）===" % ("成功" if ok else "失败"))
     return 0 if ok else 1
