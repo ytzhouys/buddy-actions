@@ -255,6 +255,13 @@ def mode_ensure_watchdog(token: str) -> int:
             log("任务层检查：%s / %s" % (res.get("status"), res.get("comp_msg") or res.get("detail")))
         except Exception as exc:  # noqa: BLE001
             log("任务层检查异常（不影响后续兜底）：%s" % type(exc).__name__)
+        # 顺手收一趟猫：10:30 时猫可能已归来，不必等整点任务
+        try:
+            import travel_claim
+            r = travel_claim.run(notify=False)
+            log("顺带收取旅行积分：+%s" % r.get("claimed", 0))
+        except Exception as exc:  # noqa: BLE001
+            log("顺带收取失败（忽略）：%s" % type(exc).__name__)
 
     runs = runs_today("watchdog.yml", token)
     if runs:
