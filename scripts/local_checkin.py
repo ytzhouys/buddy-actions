@@ -351,6 +351,20 @@ def notify_physical_win(wins: list[dict]) -> None:
 def main() -> int:
     load_env_file()
     args = set(sys.argv[1:])
+    # 本机互斥：同一时刻只跑一个 Buddy 任务。签到优先级最高，最多等 3 分钟；
+    # 等不到就让位给正在跑的任务（TravelClaim 拿不到锁会直接退出，等下一个触发点）。
+    if "--no-lock" not in args:
+        if not daily.acquire_lock(wait_sec=180):
+            log("本机任务锁被占用，本次不执行（稍后由开机守护/兜底补上）")
+            return 0
+    try:
+        return _run(args)
+    finally:
+        if "--no-lock" not in args:
+            daily.release_lock()
+
+
+def _run(args: set) -> int:
     # 开机补跑时网络常常还没就绪，先等它（最多 3 分钟），否则整条链路会一次性失败
     if "--no-wait-network" not in args:
         daily.wait_for_network()
