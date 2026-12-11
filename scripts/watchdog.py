@@ -343,6 +343,27 @@ def push_feishu(lines: list, ok: bool, title: str | None = None) -> bool:
     return False
 
 
+def acquire_lock(wait_sec: int = 120) -> bool:
+    """本机互斥锁（仅 Windows 本机有效；云端 runner 直接放行）。"""
+    if os.name != "nt":
+        return True
+    try:
+        import daily
+        return daily.acquire_lock(wait_sec)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def release_lock() -> None:
+    if os.name != "nt":
+        return
+    try:
+        import daily
+        daily.release_lock()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _decode(raw: bytes) -> str:
     if not raw:
         return ""
@@ -390,29 +411,36 @@ def mode_ensure_watchdog(token: str | None = None) -> int:
     10 分钟 ExecutionTimeLimit 到点被系统终止（0x41306），而且一行日志都没写出来。
     """
     if os.name == "nt":
+        # 本机互斥：同一时刻只跑一个 Buddy 任务，避免与签到/收取并发踩同一份登录态
+        if not acquire_lock(wait_sec=60):
+            log("本机任务锁被占用，本次兜底跳过（等下一个触发点）")
+            return 0
         try:
-            import task_health
-            res = task_health.check(notify=True, compensate=True)
-            log("任务层检查：%s / %s" % (res.get("status"),
-                                      res.get("comp_msg") or res.get("detail")))
-            for p in res.get("problems") or []:
-                log("  异常：%s" % p)
-        except Exception as exc:  # noqa: BLE001
-            log("任务层检查异常（不影响后续兜底）：%s" % type(exc).__name__)
+            try:
+                import task_health
+                res = task_health.check(notify=True, compensate=True)
+                log("任务层检查：%s / %s" % (res.get("status"),
+                                          res.get("comp_msg") or res.get("detail")))
+                for p in res.get("problems") or []:
+                    log("  异常：%s" % p)
+            except Exception as exc:  # noqa: BLE001
+                log("任务层检查异常（不影响后续兜底）：%s" % type(exc).__name__)
 
-        # 任务自愈：配置被改或任务被删时自动重建
-        if restore_tasks():
-            log("任务自愈检查完成（配置正常则未改动）")
-        else:
-            log("任务自愈检查未完成")
+            # 任务自愈：配置被改或任务被删时自动重建
+            if restore_tasks():
+                log("任务自愈检查完成（配置正常则未改动）")
+            else:
+                log("任务自愈检查未完成")
 
-        # 顺手收一趟猫：10:30 时猫可能已归来，不必等整点任务
-        try:
-            import travel_claim
-            r = travel_claim.run(notify=False)
-            log("顺带收取旅行积分：+%s" % r.get("claimed", 0))
-        except Exception as exc:  # noqa: BLE001
-            log("顺带收取失败（忽略）：%s" % type(exc).__name__)
+            # 顺手收一趟猫：10:30 时猫可能已归来，不必等整点任务
+            try:
+                import travel_claim
+                r = travel_claim.run(notify=False, lock=False)   # 已持锁
+                log("顺带收取旅行积分：+%s" % r.get("claimed", 0))
+            except Exception as exc:  # noqa: BLE001
+                log("顺带收取失败（忽略）：%s" % type(exc).__name__)
+        finally:
+            release_lock()
 
     if not token:
         token = gh_token()
