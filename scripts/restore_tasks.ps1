@@ -104,6 +104,7 @@ function Ensure-HourlyTask {
         [string]$Name,
         [string]$ScriptPath,
         [int[]]$Hours,
+        [string]$Minute = '07',
         [string]$Description,
         [string]$Python = $py
     )
@@ -117,7 +118,8 @@ function Ensure-HourlyTask {
     $argLine = '"{0}"' -f $ScriptPath
     $triggers = @()
     foreach ($h in $Hours) {
-        $triggers += New-ScheduledTaskTrigger -Daily -At ("{0:D2}:00" -f $h)
+        # 错开整点：机器整点开机时系统任务扎堆，:07 分更稳，也不跟 06:30 签到撞
+        $triggers += New-ScheduledTaskTrigger -Daily -At ("{0:D2}:{1}" -f $h, $Minute)
     }
 
     $existing = Get-ScheduledTask -TaskName $Name -TaskPath $folder -ErrorAction SilentlyContinue
@@ -144,5 +146,8 @@ function Ensure-HourlyTask {
     Write-Output ("  已创建: {0}{1} ({2}个触发点)" -f $folder, $Name, $Hours.Count)
 }
 
-Ensure-HourlyTask -Name 'BuddyTravelClaim' -ScriptPath (Join-Path $PSScriptRoot 'travel_claim.py') -Hours (7..23) -Description '猫猫旅行归来自动领取积分（对应成长计划「领取礼物」按钮）。每天07:00-23:00每小时一次，仅state=arrived时领取，幂等静默。' -Python $pyw
+# 猫出门 1~4 小时，签到脚本只在早上跑一次，归来时没人领 →「领取礼物」按钮会亮一整天。
+# 全天 24 个触发点（每小时 :07 分）：只要机器当天开过机就能领到，不留时间盲区；
+# 本机任务有互斥锁，与 06:30 签到、10:30 兜底不会并发。
+Ensure-HourlyTask -Name 'BuddyTravelClaim' -ScriptPath (Join-Path $PSScriptRoot 'travel_claim.py') -Hours (0..23) -Minute '07' -Description '猫猫旅行归来自动领取积分（对应成长计划「领取礼物」按钮）。全天每小时一次（:07分），仅state=arrived时领取，幂等静默。' -Python $pyw
 Write-Output "=== 完成 ==="
