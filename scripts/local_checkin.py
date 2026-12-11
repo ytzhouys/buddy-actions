@@ -42,6 +42,7 @@ BASE_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
 CACHE_FILE = os.path.join(BASE_DIR, "access_token.dpapi")
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
 LOG_FILE = os.path.join(BASE_DIR, "local.log")
+PENDING_FILE = os.path.join(BASE_DIR, "pending_alert.json")
 ENV_FILE = os.path.join(os.path.expanduser("~"), ".buddy-local.env")
 
 
@@ -251,7 +252,11 @@ def relay_to_github(title: str, md: str, ok: bool) -> bool:
 
 
 def notify_failure(title: str, body: str) -> None:
-    """失败/预警通知：有渠道直推 → 否则云端代推 → 都不行就本机留标记。"""
+    """失败/预警通知：有渠道直推 → 否则云端代推 → 都不行就本机留标记。
+
+    留标记这一步很关键：网络不通时告警自己也发不出去（12-11 08:07 就是这样，
+    全线失败且用户完全不知情）。留痕后由下一次成功运行补发。
+    """
     if has_push_channel():
         try:
             daily.push_failure_alert(title, body)
@@ -260,7 +265,60 @@ def notify_failure(title: str, body: str) -> None:
             log("推送告警失败：%s" % type(exc).__name__)
     if relay_to_github(title, body, ok=False):
         return
+    save_pending(title, body)
     desktop_alert(title, body)
+
+
+def save_pending(title: str, body: str) -> None:
+    """留一条待发告警：网络恢复后由下一次成功运行补发。"""
+    try:
+        os.makedirs(BASE_DIR, exist_ok=True)
+        with open(PENDING_FILE, "w", encoding="utf-8") as f:
+            json.dump({"title": title, "body": body,
+                       "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+                      f, ensure_ascii=False, indent=2)
+        log("已留待发告警（网络恢复后补发）")
+    except Exception as exc:  # noqa: BLE001
+        log("写待发告警失败（忽略）：%s" % type(exc).__name__)
+
+
+def load_pending() -> dict | None:
+    try:
+        with open(PENDING_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) and d.get("title") else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def clear_pending() -> None:
+    try:
+        if os.path.isfile(PENDING_FILE):
+            os.remove(PENDING_FILE)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def flush_pending() -> None:
+    """补发此前因网络不通而没送出的告警。"""
+    pending = load_pending()
+    if not pending:
+        return
+    log("补发此前未送达的告警：%s" % pending.get("title"))
+    title = pending.get("title") or "Buddy 任务异常"
+    body = pending.get("body") or ""
+    try:
+        if has_push_channel():
+            daily.push_failure_alert(title, body)
+            clear_pending()
+            log("待发告警已补发")
+        elif relay_to_github(title, body, ok=False):
+            clear_pending()
+            log("待发告警已补发")
+        else:
+            log("待发告警仍无法送达，继续留痕")
+    except Exception as exc:  # noqa: BLE001
+        log("补发告警失败：%s" % type(exc).__name__)
 
 
 def notify_physical_win(wins: list[dict]) -> None:
@@ -293,6 +351,9 @@ def notify_physical_win(wins: list[dict]) -> None:
 def main() -> int:
     load_env_file()
     args = set(sys.argv[1:])
+    # 开机补跑时网络常常还没就绪，先等它（最多 3 分钟），否则整条链路会一次性失败
+    if "--no-wait-network" not in args:
+        daily.wait_for_network()
     # --note "..."：补签时标注「定时任务未成功」，让日报能看出不是正常定时跑的
     note = ""
     for i, a in enumerate(sys.argv[1:], 1):
@@ -380,6 +441,8 @@ def main() -> int:
                       "errors": ["执行异常：%s" % type(exc).__name__]}
 
     if "--no-push" not in args:
+        # 先补发此前因网络不通而没送达的告警，再发今天的日报
+        flush_pending()
         if growth and growth.get("physical_wins"):
             notify_physical_win(growth["physical_wins"])
         title, common_md = daily.build_common_md(checkin, cat, ok, growth=growth, note=note)
