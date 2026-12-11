@@ -113,27 +113,67 @@ def log(msg: str) -> None:
     print("[%s] %s" % (now_cst(), msg), flush=True)
 
 
+def wait_for_network(host: str = "www.workbuddy.cn", timeout_sec: int = 180,
+                     interval_sec: int = 15) -> bool:
+    """等网络就绪再干活。
+
+    开机补跑时最容易踩的坑：机器刚起来，网卡/DNS 还没就绪，脚本一上来就
+    getaddrinfo failed，签到、成长计划、旅行状态、代推**全线失败**，而且告警
+    也因为同一个网络问题发不出去（12-11 08:07 就是这样，退出码 1）。
+    这里先探 DNS，通了就继续，最多等 timeout_sec。
+    """
+    import socket
+    deadline = time.time() + timeout_sec
+    waited = False
+    while True:
+        try:
+            socket.getaddrinfo(host, 443)
+            if waited:
+                log("网络已就绪（等待 %d 秒）" % int(time.time() - (deadline - timeout_sec)))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if time.time() >= deadline:
+                log("等待网络超时（%s），继续执行，让后续逻辑记录失败原因" % type(exc).__name__)
+                return False
+            if not waited:
+                log("网络未就绪（%s），最多等 %d 秒" % (type(exc).__name__, timeout_sec))
+                waited = True
+            time.sleep(interval_sec)
+
+
 def api_call(base: str, path: str, token: str, method: str = "POST",
-             payload=None) -> tuple[int, dict]:
+             payload=None, retries: int = 2, retry_wait: int = 15) -> tuple[int, dict]:
+    """发请求。网络层错误（DNS/连接超时）自动重试，HTTP 错误不重试。
+
+    12-11 的教训：开机瞬间网络未就绪，一次 URLError 就让整条链路失败。
+    """
     url = base.rstrip("/") + path
     body = None
     if method == "POST":
         body = json.dumps(payload if payload is not None else {},
                           ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=body, method=method)
-    req.add_header("Authorization", "Bearer " + token)
-    req.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-            return resp.status, json.loads(raw)
-    except urllib.error.HTTPError as exc:
+    last = ""
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=body, method=method)
+        req.add_header("Authorization", "Bearer " + token)
+        req.add_header("Content-Type", "application/json")
         try:
-            return exc.code, json.loads(exc.read().decode("utf-8", "replace"))
-        except Exception:  # noqa: BLE001
-            return exc.code, {"code": -1, "msg": "HTTP %s" % exc.code}
-    except Exception as exc:  # noqa: BLE001
-        return 0, {"code": -1, "msg": type(exc).__name__ + ": " + str(exc)[:160]}
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                return resp.status, json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, json.loads(exc.read().decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001
+                return exc.code, {"code": -1, "msg": "HTTP %s" % exc.code}
+        except Exception as exc:  # noqa: BLE001
+            last = type(exc).__name__ + ": " + str(exc)[:160]
+            if attempt < retries:
+                log("网络异常（%s），%d 秒后重试（%d/%d）"
+                    % (last, retry_wait, attempt + 1, retries))
+                time.sleep(retry_wait)
+                continue
+            return 0, {"code": -1, "msg": last}
 
 
 def token_days_left(token: str):
