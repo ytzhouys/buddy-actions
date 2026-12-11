@@ -33,7 +33,7 @@ Windows 任务计划 \BuddyAuto\BuddyDailyCheckin（每天 06:30，StartWhenAvai
    ├─ 2. 签到：POST checkin-activity-status 查状态 → 未签则 POST daily-checkin
    ├─ 3. 派猫：GET travel/status → arrived 先 claim 领积分 → idle 且今日未派则 depart
    │       └─ 猫 1~4 小时后回来，签到脚本当天不再跑 → 由 \BuddyAuto\BuddyTravelClaim
-   │          （07:00–23:00 每小时）补领，这才是页面「领取礼物」按钮消失的原因
+   │          （全天每小时 :07）补领，这才是页面「领取礼物」按钮消失的原因
    ├─ 4. 成长计划（growth_center.py，失败隔离）：连登 7/14/28 天档领奖 →
    │      任务领奖 → 能量够则开盲盒（每天最多1次）→ 有次数则抽奖
    │      全幂等：可领才领、够能量才开，不重复消耗；不换 Buddy 展示、不代填收货地址
@@ -77,7 +77,7 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 
 - **任务移到专用子文件夹 `\BuddyAuto\`**（原来在根路径 `\`，易被系统/优化软件清理）。
   三个任务：`\BuddyAuto\BuddyDailyCheckin`（06:30）、`\BuddyAuto\BuddyWatchdogLocalFallback`（10:30）、
-  `\BuddyAuto\BuddyTravelClaim`（07:00–23:00 每小时，17 个触发点，收取归来的猫）。
+  `\BuddyAuto\BuddyTravelClaim`（**全天 24 个触发点**，每小时 :07 分，收取归来的猫）。
   三个任务都用 **pythonw.exe**（GUI 版解释器，不分配控制台，运行时不会弹黑框到桌面）；
   输出不依赖 stdout，各脚本都写自己的文件日志（`local.log` / `watchdog.log` / `travel_claim.log`）。
 - **开机自启双入口**：启动文件夹 `BuddyAutoGuard.vbs` + HKCU Run 键 `BuddyAutoGuard`，
@@ -138,7 +138,7 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 于是「领取礼物」一直挂到次日签到或用户手点。
 
 **根治**：新增 `scripts/travel_claim.py` + `\BuddyAuto\BuddyTravelClaim`
-（每天 07:00–23:00 每小时，17 个触发点）。只读 `travel/status`，`state == "arrived"`
+（全天 24 个触发点，每小时 :07 分）。只读 `travel/status`，`state == "arrived"`
 才 POST claim，幂等、无动作静默、不派猫、不改展示 Buddy。开机守护和 10:30 兜底也会顺带跑一次。
 领取结果写 `travel_rewards.json`，日报猫猫章节显示「今日定时收取：+N 分」。
 验证命令：`python scripts/travel_claim.py --check`（只查不领）。
@@ -202,6 +202,20 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
    `api_call()` 对网络层异常自动重试 2 次。开机补跑不再因为网卡/DNS 慢而全线失败。
 6. **告警发不出去也要留痕**（2026-12-11 加）：网络不通时告警自己也发不出去，
    这时把告警写进 `pending_alert.json`，由下一次成功运行补发，堵死"故障时收不到告警"的死循环。
+7. **本机任务互斥锁**（2026-12-11 加）：同一时刻只允许一个 Buddy 任务在跑。
+   锁文件 `%LOCALAPPDATA%\BuddyCheckin\task.lock`（记录 pid），顶层入口
+   （`local_checkin` / `travel_claim` / `task_health` / `watchdog 兜底` / `ensure_tasks`）都持锁：
+   - 签到最多等 180 秒（优先级最高）；收取最多等 30 秒，拿不到就跳过、等下一个触发点；
+     兜底最多等 60 秒。
+   - 子进程（补签、嵌套调用）一律 `--no-lock` / `lock=False`，避免父子互等成死锁；
+     `daily.acquire_lock()` 同进程重入直接放行。
+   - 陈旧锁自动清理：进程已不存在（Windows 用 `OpenProcess` 判断，`os.kill(pid,0)` 在
+     Windows 上会误判），或锁文件超过 30 分钟。
+   - 12-11 08:07 的教训：DailyCheckin 与 TravelClaim 被同时补跑，两个进程同时读写
+     同一份登录态缓存、打同一批 API，互相踩。
+8. **收取时段覆盖全天**（2026-12-11 加）：触发点从 07:00–23:00（17 个）改成**全天 24 个**
+   （每小时 :07 分）。猫随时可能归来（1~4 小时不定），只要机器当天开过机就能领到，
+   不留"深夜归来无人领"的时间盲区；:07 分错开整点，避开系统任务扎堆。
 
 另外已开启 `Microsoft-Windows-TaskScheduler/Operational` 日志（10MB 环形覆盖），
 下次再出现"任务被终止/超时"，能直接拿到原始事件，不必再靠推断。
