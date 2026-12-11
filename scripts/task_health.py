@@ -41,6 +41,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import daily  # noqa: E402
+
 WORKDIR = os.path.dirname(HERE)
 CHECKIN_PY = os.path.join(HERE, "local_checkin.py")
 
@@ -200,10 +202,14 @@ def _save_state(state: dict) -> None:
 
 
 def _compensate() -> tuple[bool, str]:
-    """补跑签到（带备注让日报显示出来）。返回 (是否成功, 说明)。"""
+    """补跑签到（带备注让日报显示出来）。返回 (是否成功, 说明)。
+
+    子进程固定加 --no-lock：调用方（开机守护 / 10:30 兜底 / 本脚本自己）已经持有
+    本机互斥锁，子进程再抢会互等成死锁。
+    """
     note = "今日 06:30 定时任务异常，本卡片由兜底任务补签（见 task_health.log）"
     try:
-        r = subprocess.run([sys.executable, CHECKIN_PY, "--note", note],
+        r = subprocess.run([sys.executable, CHECKIN_PY, "--note", note, "--no-lock"],
                            cwd=WORKDIR, capture_output=True, timeout=600)
         out = _decode(r.stdout or b"").strip().splitlines()[-6:]
         for line in out:
@@ -324,6 +330,19 @@ def check(notify: bool = True, compensate: bool = True, dry_run: bool = False,
 
 def main() -> int:
     args = set(sys.argv[1:])
+    # 顶层入口持锁：避免与签到/收取任务并发读写同一份登录态缓存
+    if "--no-lock" not in args:
+        if not daily.acquire_lock(wait_sec=120):
+            log("本机任务锁被占用，本次跳过")
+            return 0
+    try:
+        return _main(args)
+    finally:
+        if "--no-lock" not in args:
+            daily.release_lock()
+
+
+def _main(args: set) -> int:
     if "--check" in args:
         check(notify=False, compensate=False, dry_run=True)
         return 0
