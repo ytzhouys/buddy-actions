@@ -117,7 +117,20 @@ def notify_once(title: str, body: str) -> None:
         log("失败告警推送异常：%s" % type(exc).__name__)
 
 
-def run(dry_run: bool = False, notify: bool = True) -> dict:
+def run(dry_run: bool = False, notify: bool = True, lock: bool = True) -> dict:
+    today = datetime.now().strftime("%Y-%m-%d")
+    # 互斥：拿不到锁就让位（每小时的下一个触发点会接手），不跟签到抢同一份登录态
+    if lock and not daily.acquire_lock(wait_sec=30):
+        log("本机任务锁被占用，本次跳过（下一个触发点再来）")
+        return {"ok": True, "claimed": 0, "state": None, "skipped": True}
+    try:
+        return _run(dry_run=dry_run, notify=notify)
+    finally:
+        if lock:
+            daily.release_lock()
+
+
+def _run(dry_run: bool = False, notify: bool = True) -> dict:
     today = datetime.now().strftime("%Y-%m-%d")
     # 开机补跑时先等网络就绪，否则一次 DNS 失败就白跑
     daily.wait_for_network()
