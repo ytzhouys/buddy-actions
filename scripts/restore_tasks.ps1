@@ -67,7 +67,18 @@ function Ensure-Task {
         foreach ($tr in $existing.Triggers) {
             if ($tr.StartBoundary -and $tr.StartBoundary.Contains('T' + $At)) { $trgOk = $true }
         }
-        if ($actOk -and $trgOk -and $existing.State -eq 'Ready') {
+        # 关键：任务正在运行时绝不能重建。
+        # Unregister 一个正在运行的任务 = 把它杀掉（LastTaskResult 变 0x41306 任务被终止），
+        # 2026-12-08 10:30 的兜底任务就是这样"消失"的；12-09、12-10 每天重复一次。
+        if ($existing.State -eq 'Running') {
+            if ($actOk -and $trgOk) {
+                Write-Output ("  正在运行且配置正确，本次不重建: {0}{1}" -f $folder, $Name)
+            } else {
+                Write-Output ("  正在运行且配置有变，本次不重建（下次自愈再处理）: {0}{1}" -f $folder, $Name)
+            }
+            return
+        }
+        if ($actOk -and $trgOk) {
             Write-Output ("  已存在且正确: {0}{1} ({2})" -f $folder, $Name, $At)
             return
         }
@@ -114,7 +125,12 @@ function Ensure-HourlyTask {
         $act = $existing.Actions[0]
         $actOk = ($act.Execute -eq $Python) -and ($act.Arguments -eq $argLine)
         $trgOk = ($existing.Triggers.Count -eq $Hours.Count)
-        if ($actOk -and $trgOk -and $existing.State -eq 'Ready') {
+        # 同上：正在运行的任务不重建，否则会被自己杀掉
+        if ($existing.State -eq 'Running') {
+            Write-Output ("  正在运行，本次不重建: {0}{1}" -f $folder, $Name)
+            return
+        }
+        if ($actOk -and $trgOk) {
             Write-Output ("  已存在且正确: {0}{1} ({2}个触发点)" -f $folder, $Name, $Hours.Count)
             return
         }
