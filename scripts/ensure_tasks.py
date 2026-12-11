@@ -21,6 +21,11 @@ import time
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import daily  # noqa: E402
+
 WORKDIR = os.path.dirname(HERE)
 RESTORE_PS1 = os.path.join(HERE, "restore_tasks.ps1")
 CHECKIN_PY = os.path.join(HERE, "local_checkin.py")
@@ -110,7 +115,8 @@ def run_checkin() -> bool:
     py = sys.executable
     note = "今日 06:30 定时任务未成功，本卡片由开机守护补签（详见 guard.log）"
     try:
-        r = subprocess.run([py, CHECKIN_PY, "--note", note], cwd=WORKDIR,
+        # --no-lock：调用方已持有本机互斥锁，子进程再抢会互等
+        r = subprocess.run([py, CHECKIN_PY, "--note", note, "--no-lock"], cwd=WORKDIR,
                            capture_output=True, timeout=600)
         raw = r.stdout or b""
         try:
@@ -136,6 +142,17 @@ def run_checkin() -> bool:
 def main() -> int:
     log("=== 开机守护启动 ===")
 
+    # 本机互斥：开机时多个任务常被同时补跑（12-11 08:07 就是），串行化避免互相踩
+    if not daily.acquire_lock(wait_sec=180):
+        log("本机任务锁被占用，本次守护跳过")
+        return 0
+    try:
+        return _main()
+    finally:
+        daily.release_lock()
+
+
+def _main() -> int:
     # 0) 先读重建前的任务快照：重建会把 LastTaskResult 清零，退出码证据只在重建前存在
     pre_info = None
     try:
@@ -166,7 +183,7 @@ def main() -> int:
     if "--no-travel-claim" not in sys.argv:
         try:
             import travel_claim
-            r = travel_claim.run(notify=False)
+            r = travel_claim.run(notify=False, lock=False)   # 已持锁，避免嵌套抢锁
             if r.get("claimed"):
                 log("开机顺带领取旅行积分 +%s" % r["claimed"])
         except Exception as exc:  # noqa: BLE001
