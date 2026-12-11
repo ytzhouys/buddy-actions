@@ -176,6 +176,112 @@ def api_call(base: str, path: str, token: str, method: str = "POST",
             return 0, {"code": -1, "msg": last}
 
 
+LOCK_FILE = os.path.join(
+    os.environ.get("LOCALAPPDATA", os.path.expanduser("~\\AppData\\Local")),
+    "BuddyCheckin", "task.lock")
+
+
+LOCK_STALE_SEC = 1800   # 锁文件超过 30 分钟一律视为陈旧（任务最长 15 分钟时限）
+
+
+def _pid_alive(pid: int) -> bool:
+    """判断进程是否还活着。
+
+    Windows 上 os.kill(pid, 0) 对"进程不存在"抛的是 OSError(87)，不是
+    ProcessLookupError，会被误判成"还活着"→ 锁永远等不到（12-11 实测踩过）。
+    这里改用 OpenProcess 判断。
+    """
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except Exception:  # noqa: BLE001
+            return True
+    try:
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        # 5 = ERROR_ACCESS_DENIED：进程在，只是没权限打开
+        return ctypes.get_last_error() == 5
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _lock_is_stale() -> bool:
+    """锁文件里的进程已经不在了 → 视为陈旧锁，可以清掉。"""
+    try:
+        with open(LOCK_FILE, "r", encoding="utf-8") as f:
+            pid = int((f.read() or "0").strip() or 0)
+    except Exception:  # noqa: BLE001
+        pid = 0
+    # 超时兜底：持锁进程被强杀（测试/系统终止）会留下残留锁，按时间判定陈旧
+    try:
+        if time.time() - os.path.getmtime(LOCK_FILE) > LOCK_STALE_SEC:
+            return True
+    except OSError:
+        return True
+    if pid <= 0 or pid == os.getpid():
+        return True
+    return not _pid_alive(pid)
+
+
+_LOCK_HELD = {"value": False}
+
+
+def acquire_lock(wait_sec: int = 60) -> bool:
+    """本机任务互斥锁：同一时刻只允许一个 Buddy 任务在跑。
+
+    12-11 08:07 的教训：DailyCheckin 与 TravelClaim 被同时补跑，两个进程同时
+    读客户端登录态、写同一个 DPAPI 缓存、打同一批 API，互相踩。
+    抢不到锁就退让（调用方决定等多久或直接退出），由下一个触发点接手。
+    同一进程内重复调用直接放行（重入），避免父子流程互等。
+    """
+    if os.name != "nt":          # 云端 runner 不参与本机互斥
+        return True
+    if _LOCK_HELD["value"]:
+        return True
+    deadline = time.time() + max(0, wait_sec)
+    while True:
+        try:
+            os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+            fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, str(os.getpid()).encode("ascii"))
+            finally:
+                os.close(fd)
+            _LOCK_HELD["value"] = True
+            return True
+        except FileExistsError:
+            if _lock_is_stale():
+                try:
+                    os.remove(LOCK_FILE)
+                except OSError:
+                    pass
+                continue
+            if time.time() >= deadline:
+                return False
+            time.sleep(2)
+        except Exception:  # noqa: BLE001
+            return True
+
+
+def release_lock() -> None:
+    if os.name != "nt":
+        return
+    _LOCK_HELD["value"] = False
+    try:
+        if os.path.isfile(LOCK_FILE):
+            os.remove(LOCK_FILE)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def token_days_left(token: str):
     """从 JWT 的 exp 字段解析剩余天数；非 JWT 或解析失败返回 None。
     仅读取过期时间，不打印任何 token 内容。"""
