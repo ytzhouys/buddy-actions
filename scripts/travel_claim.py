@@ -119,6 +119,8 @@ def notify_once(title: str, body: str) -> None:
 
 def run(dry_run: bool = False, notify: bool = True) -> dict:
     today = datetime.now().strftime("%Y-%m-%d")
+    # 开机补跑时先等网络就绪，否则一次 DNS 失败就白跑
+    daily.wait_for_network()
     try:
         at, _ = local_checkin.get_token_with_source()
     except Exception as exc:  # noqa: BLE001
