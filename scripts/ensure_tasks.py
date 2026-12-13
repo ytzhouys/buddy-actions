@@ -219,6 +219,53 @@ def ensure_autostart() -> bool:
     return ok
 
 
+def ensure_daemon() -> bool:
+    """确保常驻自愈守护进程活着；不在就拉起来。
+
+    12-13 实测：清理Pro 除了删任务和自启项，**还会杀进程**——守护进程和它拉起的
+    子进程都被清掉（退出码 5 = ACCESS_DENIED）。所以守护进程不能只靠 VBS 拉起
+    （VBS 只在登录时跑），要由每小时的自愈任务兜底拉起，形成互相保活：
+        守护进程 → 保证任务和自启入口存在
+        自愈任务 → 保证守护进程存在
+    """
+    if os.name != "nt":
+        return True
+    daemon_py = os.path.join(HERE, "guard_daemon.py")
+    lock_file = os.path.join(BASE_DIR, "guard_daemon.lock")
+    if not os.path.isfile(daemon_py):
+        return False
+    # 已经在跑？
+    try:
+        with open(lock_file, "r", encoding="utf-8") as f:
+            pid = int((f.read() or "0").strip() or 0)
+        if pid and daily._pid_alive(pid):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    # 找 pythonw 启动（GUI 版，无控制台）
+    pyw = ""
+    try:
+        import glob
+        cands = sorted(glob.glob(os.path.join(
+            os.path.expanduser("~"), ".workbuddy", "binaries", "python",
+            "versions", "*", "pythonw.exe")), reverse=True)
+        if cands:
+            pyw = cands[0]
+    except Exception:  # noqa: BLE001
+        pass
+    if not pyw:
+        log("找不到 pythonw.exe，无法拉起守护进程")
+        return False
+    try:
+        DETACHED = 0x00000008 | 0x00000200
+        p = subprocess.Popen([pyw, daemon_py], creationflags=DETACHED, close_fds=True)
+        log("已拉起常驻自愈守护进程（pid=%s）" % p.pid)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log("拉起守护进程失败：%s: %s" % (type(exc).__name__, str(exc)[:120]))
+        return False
+
+
 def main() -> int:
     log("=== 开机守护启动 ===")
 
@@ -261,7 +308,8 @@ def _main() -> int:
     ok = restore_tasks()
 
     if light:
-        # 轻量模式到此为止：只管"任务存在 + 自启入口齐全"，不补签不收取不巡检
+        # 轻量模式到此为止：只管"任务存在 + 自启入口齐全 + 守护进程活着"，不补签不收取不巡检
+        ensure_daemon()
         log("=== 轻量自愈结束（任务重建 %s）===" % ("成功" if ok else "失败"))
         return 0 if ok else 1
 
