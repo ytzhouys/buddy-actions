@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""常驻自愈守护进程：每 10 分钟检查并重建计划任务 + 修复开机自启入口。
+r"""常驻自愈守护进程：每 10 分钟检查并重建计划任务 + 修复开机自启入口 + 签到兜底。
 
 为什么需要它（12-13 实测）
 --------------------------
@@ -11,8 +11,10 @@ r"""常驻自愈守护进程：每 10 分钟检查并重建计划任务 + 修复
 今天的签到是靠补签才没漏。
 
 这个守护进程不依赖计划任务：它由开机自启的 VBS 拉起，在内存里一直活着，
-每 10 分钟跑一次 `ensure_tasks.py --light`。即使任务被清理工具删光，
-只要机器开着且这个进程还在，十几分钟内就能把任务和自启入口全部恢复。
+每 10 分钟做三件事：
+  1) 任务/自启入口在不在 → 不在就重建（ensure_tasks.py --light）；
+  2) 今天签了没 → 到点没签就直接签（local_checkin.py），**签到不再依赖计划任务**；
+  3) 猫回来了没 → 有就领（travel_claim.py）。
 
 单例：同一时刻只允许一个守护进程（pid 锁文件），重复启动会直接退出。
 """
@@ -31,12 +33,17 @@ if HERE not in sys.path:
 import daily  # noqa: E402
 
 ENSURE_PY = os.path.join(HERE, "ensure_tasks.py")
+CHECKIN_PY = os.path.join(HERE, "local_checkin.py")
+TRAVEL_PY = os.path.join(HERE, "travel_claim.py")
 LOCALAPPDATA = os.environ.get("LOCALAPPDATA", os.path.expanduser("~\\AppData\\Local"))
 BASE_DIR = os.path.join(LOCALAPPDATA, "BuddyCheckin")
 DAEMON_LOCK = os.path.join(BASE_DIR, "guard_daemon.lock")
 DAEMON_LOG = os.path.join(BASE_DIR, "guard_daemon.log")
 INTERVAL_SEC = 600          # 10 分钟
 FIRST_RUN_DELAY = 60        # 启动后先歇 1 分钟，别和开机那波任务抢
+CHECKIN_AFTER = (6, 35)     # 06:35 之后如果还没签，就由守护进程签（06:30 任务通常已跑）
+TRAVEL_MIN_INTERVAL = 3600  # 收取动作每小时最多一次
+LAST_TRAVEL = {"ts": 0.0}
 
 
 def log(msg: str) -> None:
@@ -94,13 +101,99 @@ def run_selfheal() -> None:
         log("自愈执行异常：%s: %s" % (type(exc).__name__, str(exc)[:120]))
 
 
+def run_checkin() -> None:
+    """签到兜底：任务被清理掉时，由守护进程直接把当天补上。
+
+    注意不加 --no-lock：守护进程本身不持业务锁，签到脚本自己抢锁，
+    正好和可能正在跑的任务互斥。
+    """
+    note = "06:30 定时任务未成功或已被清理，本卡片由常驻守护进程补签"
+    try:
+        r = subprocess.run(
+            [sys.executable, CHECKIN_PY, "--note", note],
+            cwd=os.path.dirname(HERE), capture_output=True, timeout=600)
+        out = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()[-4:]
+        for line in out:
+            log("  " + line.strip())
+        if r.returncode != 0:
+            log("补签返回非零(%s)" % r.returncode)
+    except Exception as exc:  # noqa: BLE001
+        log("补签执行异常：%s: %s" % (type(exc).__name__, str(exc)[:120]))
+
+
+def run_travel_claim() -> None:
+    """收取猫猫归来积分（同样不依赖计划任务）。"""
+    try:
+        r = subprocess.run(
+            [sys.executable, TRAVEL_PY],
+            cwd=os.path.dirname(HERE), capture_output=True, timeout=300)
+        out = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
+        for line in out:
+            log("  " + line.strip())
+    except Exception as exc:  # noqa: BLE001
+        log("收取执行异常：%s: %s" % (type(exc).__name__, str(exc)[:120]))
+
+
+def quick_state() -> tuple[list, bool]:
+    """快速体检：返回 (任务异常列表, 今天是否已签)。不做任何修改。
+
+    判定口径必须和 task_health 一致，否则会误报：
+      * failed（跑过且退出码非 0）→ 异常；
+      * unknown（读不到，多半是任务被删）→ 异常；
+      * not_run：任务重建后 LastRunTime 会变 1999-11-30，**天天如此**。
+        只有「每日签到」+「今天确实没签」+「已过 08:00」才算异常；
+        已签到说明补签做过了，不该反复重建。
+    """
+    import task_health
+    bad = []
+    now = datetime.now()
+    signed = task_health.signed_today()
+    for name, cn, watch in task_health.TASKS:
+        info = task_health.task_info(name)
+        ev = task_health.evaluate(info, now)
+        if ev["status"] in ("failed", "unknown"):
+            bad.append("%s(%s)" % (cn, ev["status"]))
+        elif ev["status"] == "not_run" and watch and not signed \
+                and now.hour >= task_health.EARLIEST_ALERT_HOUR:
+            bad.append("%s(%s)" % (cn, ev["status"]))
+    return bad, signed
+
+
+def tick() -> None:
+    """一轮体检 + 必要动作。日常几乎零开销，出问题才动作。"""
+    now = datetime.now()
+    try:
+        bad, signed = quick_state()
+    except Exception as exc:  # noqa: BLE001
+        log("体检异常：%s: %s" % (type(exc).__name__, str(exc)[:120]))
+        return
+
+    if bad:
+        log("任务异常：%s → 触发重建" % "、".join(bad))
+        run_selfheal()
+
+    # 签到兜底：过了 06:35 还没签，就由守护进程签（任务被清理时靠这条）
+    if (now.hour, now.minute) >= CHECKIN_AFTER and not signed:
+        log("今天还没签到 → 由守护进程补签")
+        run_checkin()
+
+    # 猫归来积分：每轮都顺手看一眼（travel_claim 内部幂等，arrived 才领）。
+    # 但限频到每小时一次，避免白跑 144 次。
+    if time.time() - LAST_TRAVEL["ts"] >= TRAVEL_MIN_INTERVAL:
+        LAST_TRAVEL["ts"] = time.time()
+        run_travel_claim()
+
+
 def main() -> int:
     if not acquire_singleton():
         return 0
     log("=== 自愈守护进程启动（每 %d 秒检查一次）===" % INTERVAL_SEC)
     time.sleep(FIRST_RUN_DELAY)
     while True:
-        run_selfheal()
+        try:
+            tick()
+        except Exception as exc:  # noqa: BLE001
+            log("守护轮次异常：%s: %s" % (type(exc).__name__, str(exc)[:150]))
         time.sleep(INTERVAL_SEC)
 
 
