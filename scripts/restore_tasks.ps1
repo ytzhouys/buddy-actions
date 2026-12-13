@@ -173,5 +173,45 @@ Ensure-HourlyTask -Name 'BuddyTravelClaim' -ScriptPath (Join-Path $PSScriptRoot 
 # 清理Pro 之类工具会删"计划任务 + 开机自启项"，12-12 22:05 就把 \BuddyAuto\ 整个
 # 连同 VBS、Run 键一起清了，导致 12-13 开机后什么都没重建。
 # 这个任务每小时跑一次 --light：只负责把业务任务和自启入口补回来。
+# 常驻守护进程必须由任务计划托管。
+# 12-13 实测：用 DETACHED 方式手动拉起的 pythonw，一 spawn 子进程就被拒
+# （退出码 5 = ACCESS_DENIED），自己也被清掉；而由任务计划启动的 pythonw
+# 全部正常完成（TravelClaim 10:07 / SelfHeal 09:53 / 兜底 10:30 均 exit 0）。
+# 所以这里用 AtStartup 触发 + 无限执行时限 + 失败自动重启。
+function Ensure-DaemonTask {
+    param(
+        [string]$Name,
+        [string]$ScriptPath,
+        [string]$Description,
+        [string]$Python = $py
+    )
+    $taskPath = '\BuddyGuard\'
+    $argLine = '"{0}"' -f $ScriptPath
+
+    $existing = Get-ScheduledTask -TaskName $Name -TaskPath $taskPath -ErrorAction SilentlyContinue
+    if ($existing) {
+        $act = $existing.Actions[0]
+        $actOk = ($act.Execute -eq $Python) -and ($act.Arguments -eq $argLine)
+        if ($actOk -and $existing.State -eq 'Running') {
+            Write-Output ("  守护已在运行: {0}{1}" -f $taskPath, $Name)
+            return
+        }
+        if ($actOk) {
+            Write-Output ("  已存在且正确: {0}{1}" -f $taskPath, $Name)
+            return
+        }
+        Unregister-ScheduledTask -TaskName $Name -TaskPath $taskPath -Confirm:$false
+        Write-Output ("  配置有变，重建: {0}{1}" -f $taskPath, $Name)
+    }
+
+    Ensure-TaskFolder -Path $taskPath
+    $action = New-ScheduledTaskAction -Execute $Python -Argument $argLine -WorkingDirectory $workdir
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName $Name -TaskPath $taskPath -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description $Description | Out-Null
+    Write-Output ("  已创建守护任务: {0}{1}（开机自启，失败自动重启 3 次）" -f $taskPath, $Name)
+}
+
 Ensure-HourlyTask -Name 'BuddySelfHeal' -ScriptPath (Join-Path $PSScriptRoot 'ensure_tasks.py') -Hours (0..23) -Minute '53' -Description '自愈守护：每小时检查并重建签到任务 + 修复开机自启入口。仅做存在性自愈，不签到不推送。' -Python $pyw -TaskPath '\BuddyGuard\'
+Ensure-DaemonTask -Name 'BuddyDaemon' -ScriptPath (Join-Path $PSScriptRoot 'guard_daemon.py') -Description '常驻自愈守护进程：由任务计划托管（开机自启），每 10 分钟体检+补签+收取。不要用 DETACHED 方式手动启动，会被安全软件拦。' -Python $pyw
 Write-Output "=== 完成 ==="
