@@ -107,6 +107,45 @@ def _decode(raw: bytes) -> str:
         return raw.decode("gbk", "replace")
 
 
+def task_info_batch(names) -> dict:
+    """一次 PowerShell 调用查多个任务的状态。
+
+    12-13 实测：清理Pro 会连进程一起杀（守护进程和它的子进程都被清掉，退出码 5
+    = ACCESS_DENIED）。短时间内大量拉起 PowerShell / Python 子进程容易撞上它的
+    清理窗口，所以这里把三个任务合并成一次调用，降低进程拉起频率。
+    返回 {任务名: info dict}；查不到的键不在返回里。
+    """
+    if os.name != "nt":
+        return {}
+    parts = []
+    for n in names:
+        parts.append(
+            "$i=Get-ScheduledTaskInfo -TaskName '%s' -TaskPath '%s';"
+            "Write-Output ('%s|' + $i.LastRunTime.ToString('yyyy-MM-dd HH:mm:ss') + "
+            "'|' + $i.LastTaskResult + '|' + $i.NextRunTime.ToString('yyyy-MM-dd HH:mm:ss'));"
+            % (n, TASK_PATH, n))
+    script = "$ErrorActionPreference='SilentlyContinue';" + "".join(parts)
+    try:
+        r = subprocess.run(
+            [powershell_path(), "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-WindowStyle", "Hidden", "-Command", script],
+            capture_output=True, timeout=90)
+        out = _decode(r.stdout)
+    except Exception as exc:  # noqa: BLE001
+        log("批量读取任务状态失败：%s: %s" % (type(exc).__name__, str(exc)[:120]))
+        return {}
+    res = {}
+    for line in out.splitlines():
+        seg = line.strip().split("|")
+        if len(seg) == 4:
+            try:
+                res[seg[0]] = {"last_run": seg[1], "result": int(seg[2] or 0),
+                               "next_run": seg[3], "missed": 0}
+            except ValueError:
+                continue
+    return res
+
+
 def task_info(name: str = TASK_NAME) -> dict | None:
     """读任务计划自己的执行结果；读不到返回 None（不抛异常）。"""
     script = (
