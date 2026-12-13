@@ -122,7 +122,8 @@ def task_info(name: str = TASK_NAME) -> dict | None:
         r = subprocess.run(
             [powershell_path(), "-NoProfile", "-ExecutionPolicy", "Bypass",
              "-WindowStyle", "Hidden", "-Command", script],
-            capture_output=True, timeout=60)
+            capture_output=True, timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         out = _decode(r.stdout).strip()
         if r.returncode != 0 and not out:
             log("读取任务状态失败(%s)：%s" % (r.returncode, _decode(r.stderr)[:200]))
@@ -210,7 +211,8 @@ def _compensate() -> tuple[bool, str]:
     note = "今日 06:30 定时任务异常，本卡片由兜底任务补签（见 task_health.log）"
     try:
         r = subprocess.run([sys.executable, CHECKIN_PY, "--note", note, "--no-lock"],
-                           cwd=WORKDIR, capture_output=True, timeout=600)
+                           cwd=WORKDIR, capture_output=True, timeout=600,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         out = _decode(r.stdout or b"").strip().splitlines()[-6:]
         for line in out:
             log("  " + line.strip())
