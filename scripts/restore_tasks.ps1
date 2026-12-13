@@ -36,6 +36,22 @@ if (Test-Path $pyw) {
 
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 
+# 任务计划文件夹不会自动创建（\BuddyGuard\ 是新加的），逐级建出来
+function Ensure-TaskFolder {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $parts = $Path.Trim('\').Split('\')
+    if ($parts.Count -eq 0) { return }
+    $svc = New-Object -ComObject Schedule.Service
+    $svc.Connect()
+    $cur = $svc.GetFolder('\')
+    foreach ($seg in $parts) {
+        if ([string]::IsNullOrWhiteSpace($seg)) { continue }
+        try { $cur = $cur.GetFolder($seg) }
+        catch { $cur = $cur.CreateFolder($seg) }
+    }
+}
+
 function Ensure-Task {
     param(
         [string]$Name,
@@ -106,9 +122,10 @@ function Ensure-HourlyTask {
         [int[]]$Hours,
         [string]$Minute = '07',
         [string]$Description,
-        [string]$Python = $py
+        [string]$Python = $py,
+        [string]$TaskPath = $folder
     )
-    $taskPath = $folder + $Name
+    $fullPath = $TaskPath + $Name
     $legacy = Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction SilentlyContinue
     if ($legacy) {
         Unregister-ScheduledTask -TaskName $Name -TaskPath '\' -Confirm:$false
@@ -122,32 +139,39 @@ function Ensure-HourlyTask {
         $triggers += New-ScheduledTaskTrigger -Daily -At ("{0:D2}:{1}" -f $h, $Minute)
     }
 
-    $existing = Get-ScheduledTask -TaskName $Name -TaskPath $folder -ErrorAction SilentlyContinue
+    $existing = Get-ScheduledTask -TaskName $Name -TaskPath $TaskPath -ErrorAction SilentlyContinue
     if ($existing) {
         $act = $existing.Actions[0]
         $actOk = ($act.Execute -eq $Python) -and ($act.Arguments -eq $argLine)
         $trgOk = ($existing.Triggers.Count -eq $Hours.Count)
         # 同上：正在运行的任务不重建，否则会被自己杀掉
         if ($existing.State -eq 'Running') {
-            Write-Output ("  正在运行，本次不重建: {0}{1}" -f $folder, $Name)
+            Write-Output ("  正在运行，本次不重建: {0}{1}" -f $TaskPath, $Name)
             return
         }
         if ($actOk -and $trgOk) {
-            Write-Output ("  已存在且正确: {0}{1} ({2}个触发点)" -f $folder, $Name, $Hours.Count)
+            Write-Output ("  已存在且正确: {0}{1} ({2}个触发点)" -f $TaskPath, $Name, $Hours.Count)
             return
         }
-        Unregister-ScheduledTask -TaskName $Name -TaskPath $folder -Confirm:$false
-        Write-Output ("  配置有变，重建: {0}{1}" -f $folder, $Name)
+        Unregister-ScheduledTask -TaskName $Name -TaskPath $TaskPath -Confirm:$false
+        Write-Output ("  配置有变，重建: {0}{1}" -f $TaskPath, $Name)
     }
 
+    Ensure-TaskFolder -Path $TaskPath
     $action = New-ScheduledTaskAction -Execute $Python -Argument $argLine -WorkingDirectory $workdir
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-    Register-ScheduledTask -TaskName $Name -TaskPath $folder -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Description $Description | Out-Null
-    Write-Output ("  已创建: {0}{1} ({2}个触发点)" -f $folder, $Name, $Hours.Count)
+    Register-ScheduledTask -TaskName $Name -TaskPath $TaskPath -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Description $Description | Out-Null
+    Write-Output ("  已创建: {0}{1} ({2}个触发点)" -f $TaskPath, $Name, $Hours.Count)
 }
 
 # 猫出门 1~4 小时，签到脚本只在早上跑一次，归来时没人领 →「领取礼物」按钮会亮一整天。
 # 全天 24 个触发点（每小时 :07 分）：只要机器当天开过机就能领到，不留时间盲区；
 # 本机任务有互斥锁，与 06:30 签到、10:30 兜底不会并发。
 Ensure-HourlyTask -Name 'BuddyTravelClaim' -ScriptPath (Join-Path $PSScriptRoot 'travel_claim.py') -Hours (0..23) -Minute '07' -Description '猫猫旅行归来自动领取积分（对应成长计划「领取礼物」按钮）。全天每小时一次（:07分），仅state=arrived时领取，幂等静默。' -Python $pyw
+
+# 自愈守护：放在另一个文件夹、另一个名字下。
+# 清理Pro 之类工具会删"计划任务 + 开机自启项"，12-12 22:05 就把 \BuddyAuto\ 整个
+# 连同 VBS、Run 键一起清了，导致 12-13 开机后什么都没重建。
+# 这个任务每小时跑一次 --light：只负责把业务任务和自启入口补回来。
+Ensure-HourlyTask -Name 'BuddySelfHeal' -ScriptPath (Join-Path $PSScriptRoot 'ensure_tasks.py') -Hours (0..23) -Minute '53' -Description '自愈守护：每小时检查并重建签到任务 + 修复开机自启入口。仅做存在性自愈，不签到不推送。' -Python $pyw -TaskPath '\BuddyGuard\'
 Write-Output "=== 完成 ==="
