@@ -15,6 +15,7 @@ r"""开机守护：确保 Buddy 签到计划任务存在且当天不漏签。
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -29,6 +30,17 @@ import daily  # noqa: E402
 WORKDIR = os.path.dirname(HERE)
 RESTORE_PS1 = os.path.join(HERE, "restore_tasks.ps1")
 CHECKIN_PY = os.path.join(HERE, "local_checkin.py")
+VBS_SRC = os.path.join(HERE, "buddy_guard.vbs")
+VBS_NAME = "BuddyAutoGuard.vbs"
+
+# 开机自启要铺多个入口：清理工具（12-13 实测 SysCleanProService）会把
+# 启动文件夹和 Run 键一起清掉，只留一个入口等于没有。
+STARTUP_USER = os.path.join(
+    os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+STARTUP_COMMON = os.path.join(
+    os.environ.get("ProgramData", r"C:\ProgramData"),
+    "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+RUN_CMD = 'wscript.exe "%s"' % VBS_SRC
 LOCALAPPDATA = os.environ.get("LOCALAPPDATA", os.path.expanduser("~\\AppData\\Local"))
 BASE_DIR = os.path.join(LOCALAPPDATA, "BuddyCheckin")
 GUARD_LOG = os.path.join(BASE_DIR, "guard.log")
@@ -69,7 +81,8 @@ def restore_tasks() -> bool:
            "-WindowStyle", "Hidden", "-File", RESTORE_PS1]
     try:
         # PowerShell 5.1 中文输出多为 GBK：先按 utf-8 严格解，失败退回 gbk
-        r = subprocess.run(cmd, capture_output=True, timeout=180)
+        r = subprocess.run(cmd, capture_output=True, timeout=180,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         def dec(raw: bytes) -> str:
             if not raw:
                 return ""
@@ -117,7 +130,8 @@ def run_checkin() -> bool:
     try:
         # --no-lock：调用方已持有本机互斥锁，子进程再抢会互等
         r = subprocess.run([py, CHECKIN_PY, "--note", note, "--no-lock"], cwd=WORKDIR,
-                           capture_output=True, timeout=600)
+                           capture_output=True, timeout=600,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         raw = r.stdout or b""
         try:
             out = raw.decode("utf-8")
@@ -139,20 +153,99 @@ def run_checkin() -> bool:
         return False
 
 
+def ensure_autostart() -> bool:
+    """确保开机自启入口齐全：启动文件夹两份 + HKCU/HKLM Run 两个键。
+
+    12-13 实测：清理Pro（SysCleanProService）在 12-12 22:05 把三个任务、
+    启动文件夹 VBS、HKCU Run 键一起删了。此前没有任何代码负责重新部署自启项
+    （12-07 是手动做的），于是 07:17 开机后什么都没重建，任务再也没回来。
+    所以这里必须**每次运行都检查并补齐**，而不是"已存在就跳过"。
+    """
+    if os.name != "nt":
+        return True
+    ok = True
+    try:
+        import winreg
+    except ImportError:  # pragma: no cover
+        return True
+
+    # 1) 两个启动文件夹各放一份 VBS 副本（用户级 + 公共级）
+    for folder in (STARTUP_USER, STARTUP_COMMON):
+        try:
+            os.makedirs(folder, exist_ok=True)
+            dst = os.path.join(folder, VBS_NAME)
+            same = False
+            if os.path.isfile(dst):
+                try:
+                    with open(VBS_SRC, "rb") as a, open(dst, "rb") as b:
+                        same = a.read() == b.read()
+                except OSError:
+                    same = False
+            if not same:
+                shutil.copy2(VBS_SRC, dst)
+                log("已部署开机自启启动器：%s" % dst)
+        except Exception as exc:  # noqa: BLE001
+            log("部署启动文件夹自启失败（%s）：%s" % (folder, type(exc).__name__))
+            ok = False
+
+    # 2) HKCU Run + HKLM Run 都指向项目目录里的 VBS（不依赖启动文件夹副本）
+    for hive, path, label in (
+            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKCU Run"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKLM Run")):
+        try:
+            with winreg.OpenKey(hive, path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+                try:
+                    cur, _ = winreg.QueryValueEx(k, "BuddyAutoGuard")
+                except FileNotFoundError:
+                    cur = None
+                if cur != RUN_CMD:
+                    winreg.SetValueEx(k, "BuddyAutoGuard", 0, winreg.REG_SZ, RUN_CMD)
+                    log("已修复开机自启项：%s" % label)
+        except FileNotFoundError:
+            try:
+                with winreg.CreateKey(hive, path, 0, winreg.KEY_SET_VALUE) as k:
+                    winreg.SetValueEx(k, "BuddyAutoGuard", 0, winreg.REG_SZ, RUN_CMD)
+                log("已写入开机自启项：%s" % label)
+            except PermissionError:
+                log("写 %s 无权限，跳过" % label)
+            except Exception as exc:  # noqa: BLE001
+                log("写 %s 失败：%s" % (label, type(exc).__name__))
+                ok = False
+        except PermissionError:
+            log("写 %s 无权限，跳过" % label)
+        except Exception as exc:  # noqa: BLE001
+            log("写 %s 异常：%s" % (label, type(exc).__name__))
+            ok = False
+    return ok
+
+
 def main() -> int:
     log("=== 开机守护启动 ===")
 
     # 本机互斥：开机时多个任务常被同时补跑（12-11 08:07 就是），串行化避免互相踩
-    if not daily.acquire_lock(wait_sec=180):
+    # --no-lock：被常驻守护进程调用时用（守护进程自己已在跑，不该和业务任务抢锁）
+    if "--no-lock" not in sys.argv and not daily.acquire_lock(wait_sec=180):
         log("本机任务锁被占用，本次守护跳过")
         return 0
     try:
         return _main()
     finally:
-        daily.release_lock()
+        if "--no-lock" not in sys.argv:
+            daily.release_lock()
 
 
 def _main() -> int:
+    # --light：只做"任务 + 自启入口"的自愈，不补签、不收取、不巡检。
+    # 给每小时跑一次的守护任务用，开销小。
+    light = "--light" in sys.argv
+    log("=== 开机守护启动%s ===" % ("（轻量自愈）" if light else ""))
+
+    # 0.1) 先确保开机自启入口齐全——被清理工具删掉时，任务重建了也白搭
+    if ensure_autostart():
+        log("开机自启入口齐全")
+    else:
+        log("开机自启入口有缺失，已尽量补齐")
+
     # 0) 先读重建前的任务快照：重建会把 LastTaskResult 清零，退出码证据只在重建前存在
     pre_info = None
     try:
@@ -166,6 +259,11 @@ def _main() -> int:
 
     # 1) 幂等重建任务（这是防『任务消失导致漏签』的核心）
     ok = restore_tasks()
+
+    if light:
+        # 轻量模式到此为止：只管"任务存在 + 自启入口齐全"，不补签不收取不巡检
+        log("=== 轻量自愈结束（任务重建 %s）===" % ("成功" if ok else "失败"))
+        return 0 if ok else 1
 
     # 2) 判断当天是否已签，决定是否补跑
     if signed_today():
