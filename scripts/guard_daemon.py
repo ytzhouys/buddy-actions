@@ -44,6 +44,14 @@ FIRST_RUN_DELAY = 60        # 启动后先歇 1 分钟，别和开机那波任�
 CHECKIN_AFTER = (6, 35)     # 06:35 之后如果还没签，就由守护进程签（06:30 任务通常已跑）
 TRAVEL_MIN_INTERVAL = 3600  # 收取动作每小时最多一次
 LAST_TRAVEL = {"ts": 0.0}
+TASK_CHECK_INTERVAL = 3600  # 任务体检每小时一次（避免频繁拉起子进程被清理工具盯上）
+LAST_CHECK = {"ts": 0.0}
+
+
+def task_health_signed_today() -> bool:
+    """今天是否已签到（只读本地日志，不拉起任何子进程）。"""
+    import task_health
+    return task_health.signed_today()
 
 
 def log(msg: str) -> None:
@@ -143,13 +151,17 @@ def quick_state() -> tuple[list, bool]:
       * not_run：任务重建后 LastRunTime 会变 1999-11-30，**天天如此**。
         只有「每日签到」+「今天确实没签」+「已过 08:00」才算异常；
         已签到说明补签做过了，不该反复重建。
+
+    三个任务用**一次** PowerShell 调用查完（12-13：清理Pro 会连进程一起杀，
+    短时间内大量拉起子进程容易撞上它的清理窗口）。
     """
     import task_health
     bad = []
     now = datetime.now()
     signed = task_health.signed_today()
+    infos = task_health.task_info_batch([n for n, _c, _w in task_health.TASKS])
     for name, cn, watch in task_health.TASKS:
-        info = task_health.task_info(name)
+        info = infos.get(name)
         ev = task_health.evaluate(info, now)
         if ev["status"] in ("failed", "unknown"):
             bad.append("%s(%s)" % (cn, ev["status"]))
@@ -160,25 +172,40 @@ def quick_state() -> tuple[list, bool]:
 
 
 def tick() -> None:
-    """一轮体检 + 必要动作。日常几乎零开销，出问题才动作。"""
+    """一轮体检 + 必要动作。日常几乎零开销，出问题才动作。
+
+    降低"进程特征"是刻意的：12-13 实测清理Pro 会连进程一起杀（守护进程和它
+    拉起的子进程都被清掉，退出码 5 = ACCESS_DENIED）。所以：
+      * 签到判定只读本地日志，**不拉起任何子进程**；
+      * 任务体检（1 次外部调用）限频每小时一次；
+      * 收取限频每小时一次。
+    平时一轮几乎零 spawn，被清理窗口撞上的概率大幅降低。
+    """
     now = datetime.now()
     try:
-        bad, signed = quick_state()
+        signed = task_health_signed_today()
     except Exception as exc:  # noqa: BLE001
-        log("体检异常：%s: %s" % (type(exc).__name__, str(exc)[:120]))
+        log("签到状态读取异常：%s: %s" % (type(exc).__name__, str(exc)[:120]))
         return
 
-    if bad:
-        log("任务异常：%s → 触发重建" % "、".join(bad))
-        run_selfheal()
+    # 任务体检：每小时一次即可（异常时的重建才是关键）
+    if time.time() - LAST_CHECK["ts"] >= TASK_CHECK_INTERVAL:
+        LAST_CHECK["ts"] = time.time()
+        try:
+            bad, _ = quick_state()
+        except Exception as exc:  # noqa: BLE001
+            bad = []
+            log("任务体检异常：%s: %s" % (type(exc).__name__, str(exc)[:120]))
+        if bad:
+            log("任务异常：%s → 触发重建" % "、".join(bad))
+            run_selfheal()
 
     # 签到兜底：过了 06:35 还没签，就由守护进程签（任务被清理时靠这条）
     if (now.hour, now.minute) >= CHECKIN_AFTER and not signed:
         log("今天还没签到 → 由守护进程补签")
         run_checkin()
 
-    # 猫归来积分：每轮都顺手看一眼（travel_claim 内部幂等，arrived 才领）。
-    # 但限频到每小时一次，避免白跑 144 次。
+    # 猫归来积分：限频每小时一次（travel_claim 内部幂等，arrived 才领）
     if time.time() - LAST_TRAVEL["ts"] >= TRAVEL_MIN_INTERVAL:
         LAST_TRAVEL["ts"] = time.time()
         run_travel_claim()
