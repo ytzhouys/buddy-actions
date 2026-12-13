@@ -163,6 +163,7 @@ def gh_token() -> str:
                     input="protocol=https\nhost=github.com\n\n",
                     capture_output=True, text=True, timeout=15,
                     env=_git_env(),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if p.stdout.strip():
                     break
@@ -386,7 +387,8 @@ def restore_tasks() -> bool:
                       "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
     cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1]
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=180)
+        r = subprocess.run(cmd, capture_output=True, timeout=180,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         for line in _decode(r.stdout).strip().splitlines()[-8:]:
             log("  " + line.strip())
         if r.returncode != 0:
