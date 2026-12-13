@@ -38,6 +38,7 @@ TRAVEL_PY = os.path.join(HERE, "travel_claim.py")
 LOCALAPPDATA = os.environ.get("LOCALAPPDATA", os.path.expanduser("~\\AppData\\Local"))
 BASE_DIR = os.path.join(LOCALAPPDATA, "BuddyCheckin")
 DAEMON_LOCK = os.path.join(BASE_DIR, "guard_daemon.lock")
+HEARTBEAT_FILE = os.path.join(BASE_DIR, "daemon_heartbeat.txt")
 DAEMON_LOG = os.path.join(BASE_DIR, "guard_daemon.log")
 INTERVAL_SEC = 600          # 10 分钟
 FIRST_RUN_DELAY = 60        # 启动后先歇 1 分钟，别和开机那波任务抢
@@ -66,33 +67,61 @@ def log(msg: str) -> None:
 
 
 def acquire_singleton() -> bool:
-    """抢 pid 锁，保证只有一个守护进程。抢不到就直接退出（说明已有）。"""
+    """抢独占文件锁，保证只有一个守护进程。
+
+    **不能用 pid 判断**：12-13 实测 pid 会被系统回收给别的进程，
+    OpenProcess 仍成功 → 误判"守护还在跑" → 新实例直接退出 → 守护彻底断线。
+    文件锁由操作系统在进程退出时自动释放，没有这种歧义。
+    """
+    global _lock_handle
     if os.name != "nt":
         return True
     try:
+        import msvcrt
         os.makedirs(BASE_DIR, exist_ok=True)
-        fd = os.open(DAEMON_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        # 已有实例？读 pid 判断是活是死
+        f = open(DAEMON_LOCK, "a+b")
+        f.seek(0, os.SEEK_END)
+        if f.tell() == 0:
+            f.write(b"1")
+            f.flush()
+        f.seek(0)
         try:
-            with open(DAEMON_LOCK, "r", encoding="utf-8") as f:
-                pid = int((f.read() or "0").strip() or 0)
-        except Exception:  # noqa: BLE001
-            pid = 0
-        if pid and daily._pid_alive(pid):
-            return False
-        try:
-            os.remove(DAEMON_LOCK)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
+            f.close()
             return False
-        return acquire_singleton()
+        _lock_handle = f          # 保持句柄；进程退出时 OS 自动释放锁
+        try:
+            f.seek(0)
+            f.truncate()
+            f.write(str(os.getpid()).encode("ascii"))
+            f.flush()
+        except OSError:
+            pass
+        return True
     except Exception:  # noqa: BLE001
         return True
+
+
+def heartbeat() -> None:
+    """写心跳文件：外部据此判断守护是否还活着（不依赖 pid）。"""
     try:
-        os.write(fd, str(os.getpid()).encode("ascii"))
-    finally:
-        os.close(fd)
-    return True
+        with open(HEARTBEAT_FILE, "w", encoding="utf-8") as f:
+            f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _decode(raw: bytes) -> str:
+    """解子进程输出：Windows 下 print 走 locale 编码（GBK），优先按 GBK 试。"""
+    if not raw:
+        return ""
+    for enc in ("gbk", "utf-8"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("gbk", "replace")
 
 
 def run_selfheal() -> None:
@@ -100,7 +129,7 @@ def run_selfheal() -> None:
         r = subprocess.run(
             [sys.executable, ENSURE_PY, "--light", "--no-lock"],
             cwd=os.path.dirname(HERE), capture_output=True, timeout=180)
-        out = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
+        out = _decode(r.stdout or b"").strip().splitlines()[-3:]
         for line in out:
             log("  " + line.strip())
         if r.returncode != 0:
@@ -120,7 +149,7 @@ def run_checkin() -> None:
         r = subprocess.run(
             [sys.executable, CHECKIN_PY, "--note", note],
             cwd=os.path.dirname(HERE), capture_output=True, timeout=600)
-        out = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()[-4:]
+        out = _decode(r.stdout or b"").strip().splitlines()[-4:]
         for line in out:
             log("  " + line.strip())
         if r.returncode != 0:
@@ -135,7 +164,7 @@ def run_travel_claim() -> None:
         r = subprocess.run(
             [sys.executable, TRAVEL_PY],
             cwd=os.path.dirname(HERE), capture_output=True, timeout=300)
-        out = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
+        out = _decode(r.stdout or b"").strip().splitlines()[-3:]
         for line in out:
             log("  " + line.strip())
     except Exception as exc:  # noqa: BLE001
@@ -215,10 +244,12 @@ def main() -> int:
     if not acquire_singleton():
         return 0
     log("=== 自愈守护进程启动（每 %d 秒检查一次）===" % INTERVAL_SEC)
+    heartbeat()
     time.sleep(FIRST_RUN_DELAY)
     while True:
         try:
             tick()
+            heartbeat()
         except Exception as exc:  # noqa: BLE001
             log("守护轮次异常：%s: %s" % (type(exc).__name__, str(exc)[:150]))
         time.sleep(INTERVAL_SEC)
