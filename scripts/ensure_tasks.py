@@ -154,69 +154,48 @@ def run_checkin() -> bool:
 
 
 def ensure_autostart() -> bool:
-    """确保开机自启入口齐全：启动文件夹两份 + HKCU/HKLM Run 两个键。
+    r"""检查开机自启入口现状——**只看不写，不主动恢复**。
 
-    12-13 实测：清理Pro（SysCleanProService）在 12-12 22:05 把三个任务、
-    启动文件夹 VBS、HKCU Run 键一起删了。此前没有任何代码负责重新部署自启项
-    （12-07 是手动做的），于是 07:17 开机后什么都没重建，任务再也没回来。
-    所以这里必须**每次运行都检查并补齐**，而不是"已存在就跳过"。
+    为什么不再自动补回（2026-12-13 决策）：
+    本机装着 360安全卫士，它的「优化加速 → 开机加速」把我们的
+    `wscript.exe ... buddy_guard.vbs` 列为"建议禁止"，「启动项管理」里也能看到它。
+    如果我们每次运行都把 Run 键 / 启动文件夹写回去，就和 360 无限拉锯
+    （它提示或禁用 → 我们写回 → 它再提示），谁也消停不了。
+
+    改成"只看不写"后，开机自愈改由两个**计划任务**互保承担：
+        \BuddyGuard\BuddyDaemon    常驻守护进程，AtStartup 触发，每 10 分钟体检+补签+收取
+        \BuddyGuard\BuddySelfHeal  每小时一次，守护进程不在就把它拉起
+    两者互为备份，完全不依赖注册表自启项 → 360 禁不禁都无所谓。
+
+    函数保留：仍然报告自启入口的现状，方便排查"开机为什么没自愈"。
     """
     if os.name != "nt":
         return True
-    ok = True
     try:
         import winreg
     except ImportError:  # pragma: no cover
         return True
 
-    # 1) 两个启动文件夹各放一份 VBS 副本（用户级 + 公共级）
-    for folder in (STARTUP_USER, STARTUP_COMMON):
-        try:
-            os.makedirs(folder, exist_ok=True)
-            dst = os.path.join(folder, VBS_NAME)
-            same = False
-            if os.path.isfile(dst):
-                try:
-                    with open(VBS_SRC, "rb") as a, open(dst, "rb") as b:
-                        same = a.read() == b.read()
-                except OSError:
-                    same = False
-            if not same:
-                shutil.copy2(VBS_SRC, dst)
-                log("已部署开机自启启动器：%s" % dst)
-        except Exception as exc:  # noqa: BLE001
-            log("部署启动文件夹自启失败（%s）：%s" % (folder, type(exc).__name__))
-            ok = False
-
-    # 2) HKCU Run + HKLM Run 都指向项目目录里的 VBS（不依赖启动文件夹副本）
+    # 1) 两个 Run 键的现状（只报告）
     for hive, path, label in (
             (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKCU Run"),
             (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKLM Run")):
         try:
-            with winreg.OpenKey(hive, path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+            with winreg.OpenKey(hive, path, 0, winreg.KEY_READ) as k:
                 try:
-                    cur, _ = winreg.QueryValueEx(k, "BuddyAutoGuard")
+                    val, _ = winreg.QueryValueEx(k, "BuddyAutoGuard")
                 except FileNotFoundError:
-                    cur = None
-                if cur != RUN_CMD:
-                    winreg.SetValueEx(k, "BuddyAutoGuard", 0, winreg.REG_SZ, RUN_CMD)
-                    log("已修复开机自启项：%s" % label)
-        except FileNotFoundError:
-            try:
-                with winreg.CreateKey(hive, path, 0, winreg.KEY_SET_VALUE) as k:
-                    winreg.SetValueEx(k, "BuddyAutoGuard", 0, winreg.REG_SZ, RUN_CMD)
-                log("已写入开机自启项：%s" % label)
-            except PermissionError:
-                log("写 %s 无权限，跳过" % label)
-            except Exception as exc:  # noqa: BLE001
-                log("写 %s 失败：%s" % (label, type(exc).__name__))
-                ok = False
-        except PermissionError:
-            log("写 %s 无权限，跳过" % label)
+                    val = None
+            log("开机自启项 %s：%s" % (label, "存在" if val else "缺失（正常，不影响，自愈由计划任务承担）"))
         except Exception as exc:  # noqa: BLE001
-            log("写 %s 异常：%s" % (label, type(exc).__name__))
-            ok = False
-    return ok
+            log("读取 %s 失败（忽略）：%s" % (label, type(exc).__name__))
+
+    # 2) 启动文件夹里我们的 VBS 副本现状（只报告，不复制）
+    for folder in (STARTUP_USER, STARTUP_COMMON):
+        dst = os.path.join(folder, VBS_NAME)
+        log("启动文件夹 %s：%s" % (os.path.basename(folder),
+                                  "有" if os.path.isfile(dst) else "无"))
+    return True
 
 
 def ensure_daemon() -> bool:
