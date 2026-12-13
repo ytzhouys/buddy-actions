@@ -172,7 +172,7 @@ def _run(dry_run: bool = False, notify: bool = True) -> dict:
                                % (st, body.get("code"), body.get("msg")))
         data = body.get("data") or {}
         got = data.get("reward_credit") or credit
-        log("✅ 已领取归来积分 +%s（record %s）" % (got, status.get("record_id")))
+        log("[OK] 已领取归来积分 +%s（record %s）" % (got, status.get("record_id")))
         record_claim(got, status.get("record_id"))
         return {"ok": True, "claimed": int(got or 0), "state": data.get("state") or "idle"}
     except Exception as exc:  # noqa: BLE001
