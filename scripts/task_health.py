@@ -250,7 +250,7 @@ def _compensate() -> tuple[bool, str]:
     note = "今日 06:30 定时任务异常，本卡片由兜底任务补签（见 task_health.log）"
     try:
         r = subprocess.run([sys.executable, CHECKIN_PY, "--note", note, "--no-lock"],
-                           cwd=WORKDIR, capture_output=True, timeout=600,
+                           cwd=WORKDIR, capture_output=True, timeout=600, env=daily.child_env(),
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         out = _decode(r.stdout or b"").strip().splitlines()[-6:]
         for line in out:
