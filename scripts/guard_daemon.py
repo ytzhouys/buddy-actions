@@ -128,7 +128,7 @@ def run_selfheal() -> None:
     try:
         r = subprocess.run(
             [sys.executable, ENSURE_PY, "--light", "--no-lock"],
-            cwd=os.path.dirname(HERE), capture_output=True, timeout=180)
+            cwd=os.path.dirname(HERE), capture_output=True, timeout=180, env=daily.child_env())
         out = _decode(r.stdout or b"").strip().splitlines()[-3:]
         for line in out:
             log("  " + line.strip())
@@ -148,7 +148,7 @@ def run_checkin() -> None:
     try:
         r = subprocess.run(
             [sys.executable, CHECKIN_PY, "--note", note],
-            cwd=os.path.dirname(HERE), capture_output=True, timeout=600)
+            cwd=os.path.dirname(HERE), capture_output=True, timeout=600, env=daily.child_env())
         out = _decode(r.stdout or b"").strip().splitlines()[-4:]
         for line in out:
             log("  " + line.strip())
@@ -163,7 +163,7 @@ def run_travel_claim() -> None:
     try:
         r = subprocess.run(
             [sys.executable, TRAVEL_PY],
-            cwd=os.path.dirname(HERE), capture_output=True, timeout=300)
+            cwd=os.path.dirname(HERE), capture_output=True, timeout=300, env=daily.child_env())
         out = _decode(r.stdout or b"").strip().splitlines()[-3:]
         for line in out:
             log("  " + line.strip())
