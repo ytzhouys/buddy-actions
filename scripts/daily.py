@@ -109,6 +109,24 @@ def redact(obj):
     return obj
 
 
+# Windows 控制台与管道默认 GBK：print 带 emoji 的字符串会抛
+# UnicodeEncodeError，把整个脚本带崩（12-13 10:52 领取猫猫积分就是这样失败的，
+# 其实 API 早已成功，只是最后一行日志崩了 → 误报"领取失败"）。
+# 这里统一把 stdout/stderr 设成 errors="replace"：编码问题最多丢字符，不崩脚本。
+for _stream in ("stdout", "stderr"):
+    try:
+        getattr(sys, _stream).reconfigure(errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def child_env() -> dict:
+    """子进程环境：强制 UTF-8 输出，避免管道捕获时中文/符号编码失败。"""
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def log(msg: str) -> None:
     print("[%s] %s" % (now_cst(), msg), flush=True)
 
@@ -306,9 +324,9 @@ def refresh_access_token(rt: str) -> str:
     if days is not None:
         os.environ["WB_TOKEN_DAYS"] = ("%.1f" % days)
         if days < 0:
-            log("⚠️ refresh token 已过期（%.1f 天），需立刻重新导出" % days)
+            log("[注意] refresh token 已过期（%.1f 天），需立刻重新导出" % days)
         elif days <= 7:
-            log("⚠️ refresh token 仅剩 %.1f 天，请尽快重新导出更新 Secret" % days)
+            log("[注意] refresh token 仅剩 %.1f 天，请尽快重新导出更新 Secret" % days)
     req = urllib.request.Request(REFRESH_API + REFRESH_PATH, data=b"{}", method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("X-Refresh-Token", rt)
