@@ -230,13 +230,17 @@ def ensure_daemon() -> bool:
     """
     if os.name != "nt":
         return True
-    lock_file = os.path.join(BASE_DIR, "guard_daemon.lock")
+    # 判断守护是否活着：**看心跳文件**，不看 pid（pid 会被系统回收给别的进程，
+    # 12-13 实测因此误判"还在跑"，新实例被单例锁挡掉，守护彻底断线）
+    hb = os.path.join(BASE_DIR, "daemon_heartbeat.txt")
+    alive = False
     try:
-        with open(lock_file, "r", encoding="utf-8") as f:
-            pid = int((f.read() or "0").strip() or 0)
-        if pid and daily._pid_alive(pid):
+        age = time.time() - os.path.getmtime(hb)
+        alive = age < 1500          # 25 分钟内有心跳 = 还活着（周期 10 分钟）
+        if alive:
             return True
-    except Exception:  # noqa: BLE001
+        log("守护进程心跳已停 %.0f 分钟，判定为未运行" % (age / 60))
+    except OSError:
         pass
     # 不在 → 通过任务计划启动守护任务（\BuddyGuard\BuddyDaemon，开机自启常驻）
     try:
