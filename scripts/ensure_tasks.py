@@ -130,7 +130,7 @@ def run_checkin() -> bool:
     try:
         # --no-lock：调用方已持有本机互斥锁，子进程再抢会互等
         r = subprocess.run([py, CHECKIN_PY, "--note", note, "--no-lock"], cwd=WORKDIR,
-                           capture_output=True, timeout=600,
+                           capture_output=True, timeout=600, env=daily.child_env(),
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         raw = r.stdout or b""
         try:
