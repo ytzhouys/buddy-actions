@@ -236,13 +236,20 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 1. **自启入口四路冗余**：`ensure_autostart()` 每次运行都检查并补齐——
    用户启动文件夹副本、公共启动文件夹副本（管理员级）、`HKCU Run`、`HKLM Run`，
    后两者都直接指向项目目录里的 `buddy_guard.vbs`（不依赖启动文件夹副本）。
-2. **常驻自愈守护**（`scripts/guard_daemon.py`）：由 VBS 拉起，**不依赖任何计划任务**，
+2. **常驻自愈守护**（`scripts/guard_daemon.py`）：**由任务计划托管**
+   （`\BuddyGuard\BuddyDaemon`，AtStartup 触发、无限执行时限、失败自动重启 3 次），
    每 10 分钟做一轮体检 + 必要动作：
    - **今天签了没 → 过 06:35 仍没签就直接签**（`local_checkin.py`），
      签到从此不再依赖计划任务，任务被清理也照签不误；
    - 猫回来了没 → 有就领（`travel_claim.py`，限频每小时一次）。
-   单例（pid 锁文件），重复启动直接退出。
-   任务被删光时，机器开着就能在十几分钟内恢复——不必等重启或重新登录。
+   **必须由任务计划托管**：12-13 实测两次——用 DETACHED 方式手动拉起的 pythonw，
+   一旦 spawn 子进程就被拒（子进程退出码 5 = ACCESS_DENIED），自己也被清掉；
+   而任务计划启动的 pythonw 全部正常完成（TravelClaim 10:07 / SelfHeal 09:53 /
+   兜底 10:30 均 exit 0）。
+   单例用 **OS 独占文件锁**（`msvcrt.locking`，进程退出自动释放），不用 pid——
+   pid 会被系统回收给别的进程，12-13 因此误判"守护还在跑"、新实例被挡掉而彻底断线。
+   外部判断守护是否存活靠 **心跳文件** `daemon_heartbeat.txt`（每轮更新），
+   `ensure_tasks.ensure_daemon()` 读心跳，超过 25 分钟没更新才重新拉起。
 
    **进程特征刻意压低**：清理Pro 不只删任务，**还杀进程**（12-13 10:05 守护进程连同它
    拉起的子进程一起被杀，子进程退出码 5 = ACCESS_DENIED）。所以守护进程平时一轮几乎
