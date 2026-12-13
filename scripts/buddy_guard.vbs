@@ -44,8 +44,6 @@ cmd = """" & pyw & """ """ & scriptPath & """ --boot"
 ' 0 = 隐藏窗口, False = 不等待
 shell.Run cmd, 0, False
 
-' 拉起常驻自愈守护（单例：已在跑会自己退出）
-If fso.FileExists(daemonPath) Then
-    cmd = """" & pyw & """ """ & daemonPath
-    shell.Run cmd, 0, False
-End If
+' 常驻守护进程由任务计划托管（\BuddyGuard\BuddyDaemon，开机自启），
+' 这里不再单独拉起：DETACHED 方式启动的 pythonw 一旦 spawn 子进程就被安全软件拦
+' （退出码 5 = ACCESS_DENIED），12-13 实测两次。ensure_tasks 会确保那个任务存在。
