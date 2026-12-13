@@ -214,7 +214,8 @@ def desktop_alert(title: str, body: str) -> None:
     try:
         import subprocess
         subprocess.run(["msg", "*", "/TIME:60", "%s：%s" % (title, body[:120])],
-                       capture_output=True, timeout=10)
+                       capture_output=True, timeout=10,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:  # noqa: BLE001 - 无 msg 命令/无会话时忽略
         pass
 
