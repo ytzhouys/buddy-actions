@@ -222,19 +222,15 @@ def ensure_autostart() -> bool:
 def ensure_daemon() -> bool:
     """确保常驻自愈守护进程活着；不在就拉起来。
 
-    12-13 实测：清理Pro 除了删任务和自启项，**还会杀进程**——守护进程和它拉起的
-    子进程都被清掉（退出码 5 = ACCESS_DENIED）。所以守护进程不能只靠 VBS 拉起
-    （VBS 只在登录时跑），要由每小时的自愈任务兜底拉起，形成互相保活：
-        守护进程 → 保证任务和自启入口存在
-        自愈任务 → 保证守护进程存在
+    启动方式必须是**任务计划**（Start-ScheduledTask），不能用 DETACHED 手动拉起：
+    12-13 实测两次——DETACHED 的 pythonw 一 spawn 子进程就被拒（退出码 5 =
+    ACCESS_DENIED），连带自己被清掉；而任务计划启动的 pythonw 全部正常完成。
+
+    平时不做任何动作（只读 pid 锁判断），避免频繁拉起子进程。
     """
     if os.name != "nt":
         return True
-    daemon_py = os.path.join(HERE, "guard_daemon.py")
     lock_file = os.path.join(BASE_DIR, "guard_daemon.lock")
-    if not os.path.isfile(daemon_py):
-        return False
-    # 已经在跑？
     try:
         with open(lock_file, "r", encoding="utf-8") as f:
             pid = int((f.read() or "0").strip() or 0)
@@ -242,27 +238,19 @@ def ensure_daemon() -> bool:
             return True
     except Exception:  # noqa: BLE001
         pass
-    # 找 pythonw 启动（GUI 版，无控制台）
-    pyw = ""
+    # 不在 → 通过任务计划启动守护任务（\BuddyGuard\BuddyDaemon，开机自启常驻）
     try:
-        import glob
-        cands = sorted(glob.glob(os.path.join(
-            os.path.expanduser("~"), ".workbuddy", "binaries", "python",
-            "versions", "*", "pythonw.exe")), reverse=True)
-        if cands:
-            pyw = cands[0]
-    except Exception:  # noqa: BLE001
-        pass
-    if not pyw:
-        log("找不到 pythonw.exe，无法拉起守护进程")
+        ps = powershell_path()
+        cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+               "-Command", "Start-ScheduledTask -TaskName 'BuddyDaemon' -TaskPath '\\BuddyGuard\\'"]
+        r = subprocess.run(cmd, capture_output=True, timeout=90)
+        if r.returncode == 0:
+            log("已通过任务计划拉起常驻自愈守护（\\BuddyGuard\\BuddyDaemon）")
+            return True
+        log("启动守护任务返回非零(%s)" % r.returncode)
         return False
-    try:
-        DETACHED = 0x00000008 | 0x00000200
-        p = subprocess.Popen([pyw, daemon_py], creationflags=DETACHED, close_fds=True)
-        log("已拉起常驻自愈守护进程（pid=%s）" % p.pid)
-        return True
     except Exception as exc:  # noqa: BLE001
-        log("拉起守护进程失败：%s: %s" % (type(exc).__name__, str(exc)[:120]))
+        log("拉起守护任务失败：%s: %s" % (type(exc).__name__, str(exc)[:120]))
         return False
 
 
