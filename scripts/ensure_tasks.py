@@ -205,23 +205,30 @@ def ensure_daemon() -> bool:
     12-13 实测两次——DETACHED 的 pythonw 一 spawn 子进程就被拒（退出码 5 =
     ACCESS_DENIED），连带自己被清掉；而任务计划启动的 pythonw 全部正常完成。
 
-    平时不做任何动作（只读 pid 锁判断），避免频繁拉起子进程。
+    平时不做任何动作（只做一次只读探测），避免频繁拉起子进程。
     """
     if os.name != "nt":
         return True
-    # 判断守护是否活着：**看心跳文件**，不看 pid（pid 会被系统回收给别的进程，
-    # 12-13 实测因此误判"还在跑"，新实例被单例锁挡掉，守护彻底断线）
+    # 判断守护是否活着：**用锁文件探测**（OS 级锁，进程退出自动释放）。
+    # 不看 pid（会被系统回收给别的进程误判），也不只看心跳——任务被重建时会先
+    # Stop 掉实例，进程已死但心跳还停在上一轮（12-17 踩过）。
+    try:
+        import guard_daemon
+        if guard_daemon.daemon_alive():
+            return True
+        log("守护进程不在（锁无人持有），准备重新拉起")
+    except Exception as exc:  # noqa: BLE001
+        log("探测守护进程失败（按未运行处理）：%s" % type(exc).__name__)
+    # 兜底：锁探测异常时再看一眼心跳，60 秒内更新过就当它在跑
     hb = os.path.join(BASE_DIR, "daemon_heartbeat.txt")
-    alive = False
     try:
         age = time.time() - os.path.getmtime(hb)
-        alive = age < 1500          # 25 分钟内有心跳 = 还活着（周期 10 分钟）
-        if alive:
+        if age < 60:
+            log("心跳刚更新（%.0f 秒前），判定为在运行" % age)
             return True
-        log("守护进程心跳已停 %.0f 分钟，判定为未运行" % (age / 60))
     except OSError:
         pass
-    # 不在 → 通过任务计划启动守护任务（\BuddyGuard\BuddyDaemon，开机自启常驻）
+    # 不在 → 通过任务计划启动守护任务（\BuddyGuard\BuddyDaemon，开机/登录自启常驻）
     try:
         ps = powershell_path()
         cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
@@ -278,9 +285,15 @@ def _main() -> int:
     # 1) 幂等重建任务（这是防『任务消失导致漏签』的核心）
     ok = restore_tasks()
 
+    # 常驻守护进程必须无条件保活。
+    # 12-17 复盘：原来只在 light 分支调用 ensure_daemon()，而 BuddySelfHeal 任务
+    # 因 ps1 里 Ensure-HourlyTask 缺 Arguments 参数（实际跑成完整模式），
+    # 导致 ensure_daemon 一次都没被调用 → 守护进程 12-13 23:04 死后没人拉起
+    # → 12-16 23:14 五个任务被 360 删光后，整条链彻底断掉，今天没执行。
+    ensure_daemon()
+
     if light:
         # 轻量模式到此为止：只管"任务存在 + 自启入口齐全 + 守护进程活着"，不补签不收取不巡检
-        ensure_daemon()
         log("=== 轻量自愈结束（任务重建 %s）===" % ("成功" if ok else "失败"))
         return 0 if ok else 1
 
