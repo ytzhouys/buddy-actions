@@ -110,7 +110,6 @@ function Ensure-Task {
 }
 
 Write-Output "=== 确保 Buddy 签到任务位于 $folder ==="
-Ensure-Task -Name 'BuddyDailyCheckin' -ScriptPath $startupScript -Arguments '' -At '06:30' -TimeoutMin 15 -Description 'Buddy 加油站每日签到+派猫（本机执行，读客户端登录态，结果经云端代推飞书）。每天06:30。' -Python $pyw
 Ensure-Task -Name 'BuddyWatchdogLocalFallback' -ScriptPath $watchdogScript -Arguments '--ensure-watchdog' -At '10:30' -TimeoutMin 10 -Description '签到看门狗本机兜底：确认云端看门狗已运行，未运行则补触发。每天10:30。' -Python $pyw
 
 # 猫出门 1~4 小时，签到脚本只在早上跑一次，归来时没人领 →「领取礼物」按钮会亮一整天。
@@ -119,6 +118,7 @@ function Ensure-HourlyTask {
     param(
         [string]$Name,
         [string]$ScriptPath,
+        [string]$Arguments = '',
         [int[]]$Hours,
         [string]$Minute = '07',
         [string]$Description,
@@ -133,6 +133,7 @@ function Ensure-HourlyTask {
     }
 
     $argLine = '"{0}"' -f $ScriptPath
+    if ($Arguments) { $argLine += ' {0}' -f $Arguments }
     $triggers = @()
     foreach ($h in $Hours) {
         # 错开整点：机器整点开机时系统任务扎堆，:07 分更稳，也不跟 06:30 签到撞
@@ -167,6 +168,12 @@ function Ensure-HourlyTask {
 # 猫出门 1~4 小时，签到脚本只在早上跑一次，归来时没人领 →「领取礼物」按钮会亮一整天。
 # 全天 24 个触发点（每小时 :07 分）：只要机器当天开过机就能领到，不留时间盲区；
 # 本机任务有互斥锁，与 06:30 签到、10:30 兜底不会并发。
+# 每日签到改成**每小时 :13 触发一次**（幂等：已签到就 skipped，不重复推卡）。
+# 原因：任务是 LogonType Interactive——机器开机但用户还没登录时根本不运行。
+# 12-17 实测：07:17 开机、08:49 才登录 → 06:30 那次直接落空，直到 08:53 的
+# 每小时兜底才补上。改成每小时后，只要登录着，最多一小时必定签上。
+Ensure-HourlyTask -Name 'BuddyDailyCheckin' -ScriptPath $startupScript -Hours (0..23) -Minute '13' -Description 'Buddy 加油站每日签到+派猫（每小时触发一次，幂等：已签到则跳过、不重复推卡）。任务为交互式登录类型，需用户已登录才运行。' -Python $pyw
+
 Ensure-HourlyTask -Name 'BuddyTravelClaim' -ScriptPath (Join-Path $PSScriptRoot 'travel_claim.py') -Hours (0..23) -Minute '07' -Description '猫猫旅行归来自动领取积分（对应成长计划「领取礼物」按钮）。全天每小时一次（:07分），仅state=arrived时领取，幂等静默。' -Python $pyw
 
 # 自愈守护：放在另一个文件夹、另一个名字下。
@@ -192,13 +199,20 @@ function Ensure-DaemonTask {
     if ($existing) {
         $act = $existing.Actions[0]
         $actOk = ($act.Execute -eq $Python) -and ($act.Arguments -eq $argLine)
-        if ($actOk -and $existing.State -eq 'Running') {
+        # 触发器也要比对：只看 action 的话，改了触发器（AtStartup→AtStartup+AtLogOn）
+        # 永远不会触发重建，12-17 就这么漏了一次
+        $trgOk = ($existing.Triggers.Count -eq 2)
+        if ($actOk -and $trgOk -and $existing.State -eq 'Running') {
             Write-Output ("  守护已在运行: {0}{1}" -f $taskPath, $Name)
             return
         }
-        if ($actOk) {
+        if ($actOk -and $trgOk) {
             Write-Output ("  已存在且正确: {0}{1}" -f $taskPath, $Name)
             return
+        }
+        if ($existing.State -eq 'Running') {
+            Stop-ScheduledTask -TaskName $Name -TaskPath $taskPath -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
         }
         Unregister-ScheduledTask -TaskName $Name -TaskPath $taskPath -Confirm:$false
         Write-Output ("  配置有变，重建: {0}{1}" -f $taskPath, $Name)
@@ -206,12 +220,19 @@ function Ensure-DaemonTask {
 
     Ensure-TaskFolder -Path $taskPath
     $action = New-ScheduledTaskAction -Execute $Python -Argument $argLine -WorkingDirectory $workdir
-    $trigger = New-ScheduledTaskTrigger -AtStartup
+    # AtStartup + AtLogOn 双触发：
+    #   AtStartup —— 开机即起（用户已登录的常开机场景）
+    #   AtLogOn  —— 用户一登录就起（12-17：07:17 开机但 08:49 才登录，
+    #                AtStartup 时交互式任务无法运行，靠这个补上）
+    $triggers = @(
+        (New-ScheduledTaskTrigger -AtStartup),
+        (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME")
+    )
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $Name -TaskPath $taskPath -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description $Description | Out-Null
-    Write-Output ("  已创建守护任务: {0}{1}（开机自启，失败自动重启 3 次）" -f $taskPath, $Name)
+    Register-ScheduledTask -TaskName $Name -TaskPath $taskPath -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Description $Description | Out-Null
+    Write-Output ("  已创建守护任务: {0}{1}（开机/登录自启，失败自动重启 3 次）" -f $taskPath, $Name)
 }
 
-Ensure-HourlyTask -Name 'BuddySelfHeal' -ScriptPath (Join-Path $PSScriptRoot 'ensure_tasks.py') -Hours (0..23) -Minute '53' -Description '自愈守护：每小时检查并重建签到任务 + 修复开机自启入口。仅做存在性自愈，不签到不推送。' -Python $pyw -TaskPath '\BuddyGuard\'
+Ensure-HourlyTask -Name 'BuddySelfHeal' -ScriptPath (Join-Path $PSScriptRoot 'ensure_tasks.py') -Arguments '--light' -Hours (0..23) -Minute '53' -Description '自愈守护：每小时检查并重建签到任务 + 修复开机自启入口。仅做存在性自愈，不签到不推送。' -Python $pyw -TaskPath '\BuddyGuard\'
 Ensure-DaemonTask -Name 'BuddyDaemon' -ScriptPath (Join-Path $PSScriptRoot 'guard_daemon.py') -Description '常驻自愈守护进程：由任务计划托管（开机自启），每 10 分钟体检+补签+收取。不要用 DETACHED 方式手动启动，会被安全软件拦。' -Python $pyw
 Write-Output "=== 完成 ==="
