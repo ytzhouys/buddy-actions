@@ -361,6 +361,25 @@ python scripts/buddy_guard_service.py --remove
 #   需要重装：python scripts/buddy_guard_service.py --startup auto install
 ```
 
+**关于"升级后要不要重装服务"（2026-12-17 核实）**
+- 服务的 ImagePath 写死了 `versions\3.13.12\pythonservice.exe`。
+- 实测：WorkBuddy 客户端升级（如 5.12.3 → 5.13.x）**不会**换 Python 版本目录，
+  只是覆盖该目录里的文件 → 服务照常有效。**只有捆绑的 Python 从 3.13.x 升到 3.14.x 才会断**，
+  属于低频事件（当前 WorkBuddy 5.12.3，内置 Python 目录只有 3.13.12 一个）。
+- 即便真断了也**不用手工修**：`ensure_autostart()`（12-17 恢复写回）会保证
+  **公共启动文件夹副本 + HKLM Run** 存在，两者指向项目目录里的 `buddy_guard.vbs`，
+  而 VBS 内部是**通配查找** `versions/*/pythonw.exe` → **天然版本无关**，
+  登录时会用最新 pythonw 重建任务并补签。
+- 只写机器级的两处、**不写 HKCU Run**：360 只禁用户级 Run 键（12-13 实测），
+  写回去只会和它拉锯。
+
+**三道锚点（任一活着就能恢复）**
+| # | 锚点 | 版本敏感？ | 触发时机 |
+|---|---|---|---|
+| 1 | Windows 服务 `BuddyAutoGuard` | 是（指向内置 Python） | 开机 + 每 5 分钟 |
+| 2 | 公共启动文件夹 VBS + HKLM Run | **否**（VBS 通配找 pythonw） | 用户登录时 |
+| 3 | 计划任务互保（Daemon ↔ SelfHeal） | 否 | 每小时 / 每 10 分钟 |
+
 ## 二、真实接口（以本机 app.asar 代码 + 实测请求返回为准）
 
 | 用途 | 方法 | 路径 | 基址 |
