@@ -154,48 +154,77 @@ def run_checkin() -> bool:
 
 
 def ensure_autostart() -> bool:
-    r"""检查开机自启入口现状——**只看不写，不主动恢复**。
+    """确保**版本无关**的开机自启入口：公共启动文件夹副本 + HKLM Run。
 
-    为什么不再自动补回（2026-12-13 决策）：
-    本机装着 360安全卫士，它的「优化加速 → 开机加速」把我们的
-    `wscript.exe ... buddy_guard.vbs` 列为"建议禁止"，「启动项管理」里也能看到它。
-    如果我们每次运行都把 Run 键 / 启动文件夹写回去，就和 360 无限拉锯
-    （它提示或禁用 → 我们写回 → 它再提示），谁也消停不了。
+    为什么是"版本无关"：这两个入口指向项目目录里的 `buddy_guard.vbs`，
+    而 VBS 内部是**通配查找** `~/.workbuddy/binaries/python/versions/*/pythonw.exe`，
+    所以 WorkBuddy 换 Python 版本目录也不会失效。
 
-    改成"只看不写"后，开机自愈改由两个**计划任务**互保承担：
-        \BuddyGuard\BuddyDaemon    常驻守护进程，AtStartup 触发，每 10 分钟体检+补签+收取
-        \BuddyGuard\BuddySelfHeal  每小时一次，守护进程不在就把它拉起
-    两者互为备份，完全不依赖注册表自启项 → 360 禁不禁都无所谓。
+    为什么只写这两处、**不写 HKCU Run**：
+    360安全卫士会扫描并"禁止自启动"用户级 Run 键（12-13 实测它删过 HKCU 那条）。
+    写回去只会和它无限拉锯（它禁 → 我写 → 它再禁）。
+    公共启动文件夹是管理员级的、HKLM Run 是机器级的，都不在它的用户级扫描范围。
 
-    函数保留：仍然报告自启入口的现状，方便排查"开机为什么没自愈"。
+    12-17 起这个函数**恢复写回**（12-13 曾经改成只看不写），因为它是
+    "Windows 服务失效时"的第二道兜底：即使服务因 Python 换版本而起不来，
+    登录时这两个入口仍会用**最新**的 pythonw 重建任务并补签。
     """
     if os.name != "nt":
         return True
+    ok = True
     try:
         import winreg
     except ImportError:  # pragma: no cover
         return True
 
-    # 1) 两个 Run 键的现状（只报告）
-    for hive, path, label in (
-            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKCU Run"),
-            (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKLM Run")):
-        try:
-            with winreg.OpenKey(hive, path, 0, winreg.KEY_READ) as k:
-                try:
-                    val, _ = winreg.QueryValueEx(k, "BuddyAutoGuard")
-                except FileNotFoundError:
-                    val = None
-            log("开机自启项 %s：%s" % (label, "存在" if val else "缺失（正常，不影响，自愈由计划任务承担）"))
-        except Exception as exc:  # noqa: BLE001
-            log("读取 %s 失败（忽略）：%s" % (label, type(exc).__name__))
+    # 1) 公共启动文件夹放一份 VBS 副本（机器级，360 用户级扫描一般不碰）
+    try:
+        os.makedirs(STARTUP_COMMON, exist_ok=True)
+        dst = os.path.join(STARTUP_COMMON, VBS_NAME)
+        same = False
+        if os.path.isfile(dst):
+            try:
+                with open(VBS_SRC, "rb") as a, open(dst, "rb") as b:
+                    same = a.read() == b.read()
+            except OSError:
+                same = False
+        if not same:
+            shutil.copy2(VBS_SRC, dst)
+            log("已部署公共启动文件夹自启：%s" % dst)
+    except Exception as exc:  # noqa: BLE001
+        log("部署公共启动文件夹自启失败：%s" % type(exc).__name__)
+        ok = False
 
-    # 2) 启动文件夹里我们的 VBS 副本现状（只报告，不复制）
-    for folder in (STARTUP_USER, STARTUP_COMMON):
-        dst = os.path.join(folder, VBS_NAME)
-        log("启动文件夹 %s：%s" % (os.path.basename(folder),
-                                  "有" if os.path.isfile(dst) else "无"))
-    return True
+    # 2) HKLM Run 指向项目目录里的 VBS（版本无关）
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"Software\Microsoft\Windows\CurrentVersion\Run",
+                            0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+            try:
+                cur, _ = winreg.QueryValueEx(k, "BuddyAutoGuard")
+            except FileNotFoundError:
+                cur = None
+            if cur != RUN_CMD:
+                winreg.SetValueEx(k, "BuddyAutoGuard", 0, winreg.REG_SZ, RUN_CMD)
+                log("已写入开机自启项：HKLM Run")
+    except PermissionError:
+        log("写 HKLM Run 无权限，跳过")
+    except Exception as exc:  # noqa: BLE001
+        log("写 HKLM Run 失败：%s" % type(exc).__name__)
+        ok = False
+
+    # 3) HKCU Run：只报告，不写回（360 会禁它，写回去只会拉锯）
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as k:
+            try:
+                winreg.QueryValueEx(k, "BuddyAutoGuard")
+                log("开机自启项 HKCU Run：存在（360 可能会禁它，不影响主链路）")
+            except FileNotFoundError:
+                log("开机自启项 HKCU Run：缺失（正常，不影响，自愈由服务+公共启动文件夹承担）")
+    except Exception:  # noqa: BLE001
+        pass
+    return ok
 
 
 def ensure_daemon() -> bool:
