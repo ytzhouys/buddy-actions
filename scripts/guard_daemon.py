@@ -240,6 +240,44 @@ def tick() -> None:
         run_travel_claim()
 
 
+def daemon_alive() -> bool:
+    """探测守护进程是否真的活着——**用 OS 文件锁判定**，不靠 pid、不靠心跳。
+
+    12-17 踩过两个坑：
+      * pid 会被系统回收给别的进程 → OpenProcess 仍成功 → 误判"还活着"；
+      * 心跳文件 25 分钟内更新也不代表进程还在（任务被重建时会先 Stop 再重建，
+        进程已经没了，但心跳还停在上一轮）。
+    锁是 OS 级对象，进程退出必然释放；拿不到锁 = 确实有人在跑。
+    """
+    if os.name != "nt":
+        return True
+    try:
+        import msvcrt
+        f = open(DAEMON_LOCK, "a+b")
+        try:
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b"1")
+                f.flush()
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True          # 锁被占 → 有实例在跑
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            return False             # 拿到锁 → 没人持有
+        finally:
+            try:
+                f.close()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def main() -> int:
     if not acquire_singleton():
         return 0
