@@ -325,6 +325,42 @@ Buddy 的 refresh token 与桌面客户端共用，任何两边同时用的方�
 互保闭环的前提是"至少有一个活着"。需要一个 360 碰不到的外部锚点（Windows 服务或
 WMI 永久事件订阅），否则只能靠"360 界面里关掉自动优化/定时优化"根治。
 
+### 第六道闸：Windows 服务 BuddyAutoGuard（2026-12-17 已装）
+
+360 会把"被计划任务引用的脚本"判为开机自启程序并**删掉引用它的计划任务**；
+计划任务之间互保的前提是"至少还有一个活着"，被全删时前提就没了。
+**Windows 服务不在 360 的扫描范围里**（既不是启动项也不是计划任务），所以用它当外部锚点。
+
+| 项 | 值 |
+|---|---|
+| 服务名 | `BuddyAutoGuard`（显示名"Buddy 加油站自愈守护"） |
+| 身份 / 启动 | LocalSystem / Automatic |
+| 行为 | 每 5 分钟跑一次 `ensure_tasks.py --light --no-lock` → 重建五个任务 + 确认守护进程存活 |
+| 日志 | `%LOCALAPPDATA%\BuddyCheckin\service.log` |
+| 脚本 | `scripts/buddy_guard_service.py`（依赖 pywin32） |
+
+**装服务时踩到的三个坑（已修，写在这里免得重蹈）**：
+1. **身份**：SYSTEM 下 `$env:USERNAME` 是 "SYSTEM"，ps1 会把任务 Principal 注册成
+   `机器\SYSTEM` → 任务读不到用户 DPAPI 登录态 → 签到必失败。
+   → `child_env()` 显式设 USERNAME/USERDOMAIN/USERPROFILE/LOCALAPPDATA 为真实用户。
+2. **日志落错目录**：SYSTEM 的 LOCALAPPDATA 指向 systemprofile。
+   → `find_user_profile()` 从注册表 ProfileList 找 Administrator 的 ProfileImagePath。
+3. **`sys.executable` 在服务里是 `pythonservice.exe`**：用它跑普通脚本会被当成服务模块
+   导入，打印一句 NOTE 后以退出码 2 结束，自愈根本没执行。
+   → `real_python()` 用同目录的 `python.exe`。
+
+**实测**：手动删掉 `BuddyTravelClaim` → 下一轮自愈（09:38:11）自动重建（24 个触发点）。
+
+**维护**：
+```powershell
+# 查看 / 重启 / 停止
+Get-Service BuddyAutoGuard ; Restart-Service BuddyAutoGuard ; Stop-Service BuddyAutoGuard
+# 卸载
+python scripts/buddy_guard_service.py --remove
+# ⚠️ WorkBuddy 升级会换 Python 版本目录，服务的 pythonservice.exe 路径随之失效，
+#   需要重装：python scripts/buddy_guard_service.py --startup auto install
+```
+
 ## 二、真实接口（以本机 app.asar 代码 + 实测请求返回为准）
 
 | 用途 | 方法 | 路径 | 基址 |
