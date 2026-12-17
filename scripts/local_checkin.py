@@ -461,18 +461,30 @@ def _run(args: set) -> int:
         if growth and growth.get("physical_wins"):
             notify_physical_win(growth["physical_wins"])
         title, common_md = daily.build_common_md(checkin, cat, ok, growth=growth, note=note)
-        if has_push_channel():
-            pushed, msg = daily.push_feishu(checkin, cat, ok, growth=growth, note=note)
-            log(msg)
-            try:
-                for name, res in notify.push_all(title, common_md).items():
-                    log("%s推送：%s" % (name, res["msg"]))
-            except Exception as exc:  # noqa: BLE001
-                log("额外渠道推送异常，已隔离：%s" % type(exc).__name__)
+        # 幂等：当天日报只推一次。
+        # 12-17 起 DailyCheckin 改成每小时触发（:13），否则一天会推 24 张卡片。
+        # 判定：今天已经推过日报，且本次只是"已签到、无需重复打卡" → 不重复推。
+        # 但如果是失败后补签成功（本次是 checked_in），仍要推一张成功日报。
+        push_state = load_state()
+        pushed_today = (push_state.get("last_push_date") == today)
+        just_checked_in = (checkin.get("action") == "checked_in")
+        if pushed_today and not just_checked_in:
+            log("今日日报已推送过，本次无需重复推送（签到动作：%s）" % checkin.get("action"))
         else:
-            # 本机不存 webhook，交给云端代推；这条 run 也是给看门狗的心跳
-            if not relay_to_github(title, common_md, ok):
-                desktop_alert(title, common_md)
+            if has_push_channel():
+                pushed, msg = daily.push_feishu(checkin, cat, ok, growth=growth, note=note)
+                log(msg)
+                try:
+                    for name, res in notify.push_all(title, common_md).items():
+                        log("%s推送：%s" % (name, res["msg"]))
+                except Exception as exc:  # noqa: BLE001
+                    log("额外渠道推送异常，已隔离：%s" % type(exc).__name__)
+            else:
+                # 本机不存 webhook，交给云端代推；这条 run 也是给看门狗的心跳
+                if not relay_to_github(title, common_md, ok):
+                    desktop_alert(title, common_md)
+            push_state["last_push_date"] = today
+            save_state(push_state)
 
     evidence["summary"] = {"overall_success": ok, "checkin": daily.redact(checkin),
                            "cat": daily.redact(cat)}
