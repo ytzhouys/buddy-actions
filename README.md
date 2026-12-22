@@ -361,24 +361,36 @@ python scripts/buddy_guard_service.py --remove
 #   需要重装：python scripts/buddy_guard_service.py --startup auto install
 ```
 
-**关于"升级后要不要重装服务"（2026-12-17 核实）**
+**关于"升级后要不要重装服务"（2026-12-22 更新：此节已被下节取代）**
 - 服务的 ImagePath 写死了 `versions\3.13.12\pythonservice.exe`。
-- 实测：WorkBuddy 客户端升级（如 5.12.3 → 5.13.x）**不会**换 Python 版本目录，
-  只是覆盖该目录里的文件 → 服务照常有效。**只有捆绑的 Python 从 3.13.x 升到 3.14.x 才会断**，
-  属于低频事件（当前 WorkBuddy 5.12.3，内置 Python 目录只有 3.13.12 一个）。
-- 即便真断了也**不用手工修**：`ensure_autostart()`（12-17 恢复写回）会保证
-  **公共启动文件夹副本 + HKLM Run** 存在，两者指向项目目录里的 `buddy_guard.vbs`，
-  而 VBS 内部是**通配查找** `versions/*/pythonw.exe` → **天然版本无关**，
-  登录时会用最新 pythonw 重建任务并补签。
-- 只写机器级的两处、**不写 HKCU Run**：360 只禁用户级 Run 键（12-13 实测），
-  写回去只会和它拉锯。
+- ⚠️ **实测更新（12-22）**：WorkBuddy 12-18 更新时把内置 Python 目录**整个换成了干净版**，
+  `pythonservice.exe`、`pywintypes313.dll`、以及我 12-17 装的 **pywin32 整包都被清掉了**
+  → 服务从 **12-19 起每次开机启动失败**（事件 ID 7000「系统找不到指定的文件」）。
+- 所以"升级换目录"这个说法当时也不准确：**目录名没变（仍是 3.13.12），但目录内容被换过**，
+  装在里面的东西会一起消失。**任何依赖内置 Python 的东西都活不过一次 WorkBuddy 更新。**
 
-**三道锚点（任一活着就能恢复）**
-| # | 锚点 | 版本敏感？ | 触发时机 |
+### 因此改用 VBS 承载常驻守护（2026-12-22，版本无关）
+
+`buddy_guard.vbs` 内部是**通配查找** `versions/*/pythonw.exe` → WorkBuddy 怎么更新都不失效。
+12-22 起 VBS 会**同时**做两件事：
+1. 跑一次 `ensure_tasks.py --boot` → 重建任务 + 补签；
+2. **拉起常驻自愈守护 `guard_daemon.py`**（普通子进程 + 隐藏窗口，**不是** DETACHED）。
+
+> DETACHED 的坑：12-13 用 `creationflags=DETACHED` 启动的 pythonw，一旦 spawn 子进程就被
+> 安全软件拦（退出码 5 = ACCESS_DENIED），自己也被清掉。VBS 的 `shell.Run(cmd, 0, False)`
+> 是普通子进程，**实测可稳定常驻**（12-22 连续观察 55 秒存活，且每 10 分钟正常执行 tick）。
+
+**当前三道锚点（全部版本无关）**
+| # | 锚点 | 触发时机 | 说明 |
 |---|---|---|---|
-| 1 | Windows 服务 `BuddyAutoGuard` | 是（指向内置 Python） | 开机 + 每 5 分钟 |
-| 2 | 公共启动文件夹 VBS + HKLM Run | **否**（VBS 通配找 pythonw） | 用户登录时 |
-| 3 | 计划任务互保（Daemon ↔ SelfHeal） | 否 | 每小时 / 每 10 分钟 |
+| 1 | 公共启动文件夹 VBS + HKLM Run | 用户登录时 | 跑 ensure_tasks（重建+补签）+ 拉起常驻守护 |
+| 2 | 任务计划 `BuddyDaemon`（AtStartup + AtLogOn） | 开机 / 登录 | 常驻守护，任务被删就重建；与 VBS 启动的实例靠单例锁共存 |
+| 3 | 计划任务互保（DailyCheckin 每小时 :13 / TravelClaim :07 / SelfHeal :53） | 每小时 | 签到幂等、收取、自愈重建 |
+
+**Windows 服务 `BuddyAutoGuard` 现状**：12-19 起启动失败（pythonservice.exe 被 WorkBuddy 更新清掉），
+**已不再承担兜底作用**；建议卸载（`python scripts/buddy_guard_service.py --remove`），未擅自卸载。
+若要保留服务并让它长期有效，需把 Python 复制到固定目录（如 `C:\ProgramData\BuddyGuard\python\`）
+并让服务指向那份——**但收益不大**，因为上面三道锚点已经全部版本无关。
 
 ## 二、真实接口（以本机 app.asar 代码 + 实测请求返回为准）
 
